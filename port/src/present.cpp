@@ -59,7 +59,7 @@ int               wait_frames = 0;
  * Enables intermediate displays for game frames below the requested presentation cadence.
  */
 bool InterpolateFrame([[maybe_unused]] int frames) {
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
     return settings.interpolation && frames > 1;
 #else
     return settings.interpolation;

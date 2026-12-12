@@ -1,4 +1,4 @@
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 #include "platform/zip_archive.hpp"
 #else
 #include "kazarov_bridge/rust/lib.h"
@@ -39,7 +39,7 @@ public:
         CT_PROFILE_ZONE("Open asset archive");
         const auto text = Utf8(path);
         try {
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
             archive_.emplace(path);
 #else
             archive_.emplace(kazarov::open_archive(rust::Str(text.data(), text.size())));
@@ -47,7 +47,7 @@ public:
         } catch (const std::exception &error) {
             throw std::runtime_error(error.what());
         }
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
         const auto &archive = archive_->Entries();
         const auto  count = archive.size();
 #else
@@ -63,7 +63,7 @@ public:
                                  std::to_string(error ? 0 : static_cast<long long>(time.time_since_epoch().count())) + '|';
         for (std::size_t index = 0; index < count; ++index) {
             auto &entry = entries_[index];
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
             const auto &record = archive[index];
             const auto &name = record.name;
             entry.size = record.size;
@@ -123,7 +123,7 @@ public:
         }
         CT_PROFILE_TEXT(entries_[index].name.data(), entries_[index].name.size());
         try {
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
             return archive_->Read(index, std::span(static_cast<std::uint8_t *>(buffer), size));
 #else
             kazarov::archive_read_entry(**archive_, index, rust::Slice<std::uint8_t>(static_cast<std::uint8_t *>(buffer), size));
@@ -151,7 +151,7 @@ public:
             prefix_file_.open(file_, std::ios::binary);
         }
         prefix_file_.clear();
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
         std::uint64_t offset = 0;
         try {
             offset = archive_->DataOffset(index);
@@ -173,7 +173,7 @@ public:
         if (!entry.stored) {
             return std::nullopt;
         }
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
         std::uint64_t offset = 0;
         try {
             offset = archive_->DataOffset(index);
@@ -235,7 +235,7 @@ private:
 
     fs::path    file_;  /**< Archive file. */
     std::string label_; /**< Archive filename shown in diagnostics. */
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
     std::optional<kazarov::ZipArchive> archive_; /**< Indexed native archive. */
 #else
     std::optional<rust::Box<kazarov::Archive>> archive_; /**< Open archive. */

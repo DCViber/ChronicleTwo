@@ -53,6 +53,8 @@
 #include "test_hooks.hpp"
 #ifdef __SWITCH__
 #include "switch_main.hpp"
+#elifdef __vita__
+#include "vita_main.hpp"
 #endif
 
 namespace {
@@ -218,7 +220,7 @@ void ReportPipelineProgress(std::uint32_t done, std::uint32_t total) {
 
 // V-Sync off presents immediately where the surface offers it. The Switch always waits for V-Sync.
 gfx::PresentMode PresentMode(ConfigPresentMode mode) {
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
     static_cast<void>(mode);
     return gfx::PresentMode::Fifo;
 #else
@@ -238,7 +240,7 @@ gfx::RenderThreadMode RenderThread(ConfigRenderThread mode) {
 }
 
 gfx::FrameLayout Layout(const Config &config) {
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
     return {.aspect = gfx::AspectMode::Fill, .ui_scale = config.ui_scale};
 #else
     return {.aspect = config.aspect == ConfigAspect::Auto ? gfx::AspectMode::Fill : gfx::AspectMode::Letterbox, .ui_scale = config.ui_scale};
@@ -373,6 +375,8 @@ void LogSessionHeader() {
     constexpr std::string_view os = "Windows";
 #elifdef __SWITCH__
     constexpr std::string_view os = "Nintendo Switch";
+#elifdef __vita__
+    constexpr std::string_view os = "PS Vita";
 #elifdef __APPLE__
     constexpr std::string_view os = "macOS";
 #else
@@ -452,6 +456,9 @@ int Run(int argc, const char **argv) {
 #ifdef __SWITCH__
     SwitchDisplaySize(window.width, window.height);
     window.fullscreen = true;
+#elifdef __vita__
+    VitaDisplaySize(window.width, window.height);
+    window.fullscreen = true;
 #endif
     window.vulkan = !offscreen;
 #ifdef __SWITCH__
@@ -506,6 +513,8 @@ int Run(int argc, const char **argv) {
     }
 #ifdef __SWITCH__
     SwitchConfigureRenderer(renderer);
+#elifdef __vita__
+    VitaConfigureRenderer(renderer);
 #endif
     if (const char *timing = std::getenv("KZ_PERF_LOG")) {
         gfx::SetFrameTimingEnabled(std::string_view(timing) == "1");
@@ -595,6 +604,8 @@ int main(int argc, const char **argv) {
     return SDL_RunApp(argc, const_cast<char **>(argv), IosMain, nullptr);
 #elifdef __SWITCH__
     return SwitchMain(argc, argv, Run);
+#elifdef __vita__
+    return VitaMain(argc, argv, Run);
 #else
     return Run(argc, argv);
 #endif

@@ -1,7 +1,9 @@
-#ifndef __SWITCH__
-#include "kazarov_bridge/rust/lib.h"
-#else
+#ifdef __SWITCH__
 #include "switch_main.hpp"
+#elifdef __vita__
+#include "vita_main.hpp"
+#else
+#include "kazarov_bridge/rust/lib.h"
 #endif
 
 #include <SDL3/SDL.h>
@@ -90,6 +92,8 @@ void FirstRunRequireData(const fs::path &root, bool headless) {
     if (!headless) {
 #ifdef __SWITCH__
         SwitchShowMissingData();
+#elifdef __vita__
+        VitaShowMissingData();
 #else
         try {
             const auto path = root.u8string();

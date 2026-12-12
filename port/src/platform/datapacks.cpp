@@ -21,7 +21,7 @@
 #include <utility>
 
 #define STBI_NO_STDIO
-#ifndef __SWITCH__
+#if !(defined(__SWITCH__) || defined(__vita__))
 #include "kazarov_bridge/rust/lib.h"
 #endif
 #include "stb_image.h"
@@ -56,14 +56,14 @@ constexpr uint64_t kMaxDecodedBytes = 256ull * 1024 * 1024;
 /** Maximum compressed PNG size accepted before reading its contents. */
 constexpr uint64_t kMaxFileBytes = 256ull * 1024 * 1024;
 /** RGBA storage the decode cache keeps, least recently used first out. */
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 constexpr std::size_t kDecodeCacheBytes = 64ull * 1024 * 1024;
 #else
 constexpr std::size_t kDecodeCacheBytes = 512ull * 1024 * 1024;
 #endif
 
 /** Largest number of Prefetch worker threads. */
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 constexpr unsigned kMaxPrefetchWorkers = 2;
 #else
 constexpr unsigned kMaxPrefetchWorkers = 8;
@@ -331,7 +331,7 @@ bool DecodePng(std::span<const uint8_t> bytes, uint32_t &width, uint32_t &height
     }
     // The bridge's decoder inflates several times faster than stb_image; stb_image still reads what it rejects.
     rgba.resize(static_cast<std::size_t>(width) * height * 4);
-#ifndef __SWITCH__
+#if !(defined(__SWITCH__) || defined(__vita__))
     try {
         kazarov::png_decode_rgba(rust::Slice<const uint8_t>(bytes.data(), bytes.size()), width, height,
                                  rust::Slice<uint8_t>(rgba.data(), rgba.size()));

@@ -1,6 +1,6 @@
 #include "lua.h"
 #include "luacode.h"
-#ifndef __SWITCH__
+#if !(defined(__SWITCH__) || defined(__vita__))
 #include "luacodegen.h"
 #endif
 #include "lualib.h"
@@ -869,7 +869,7 @@ std::vector<std::filesystem::path> PrecompiledFiles(const std::filesystem::path 
     return files;
 }
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 /**
  * Reads the bytecode of the scripts a fight can start at any moment, so starting one reads no files.
  */
@@ -946,7 +946,7 @@ bool PushModuleFunction(lua_State *lua, const std::filesystem::path &file, std::
     }
     lua_pop(lua, 2);
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
     if (const auto prefetched = script_prefetch.Find(key)) {
         const std::string prefetched_chunk = "@" + PathsDisplay(file);
         if (luau_load(lua, prefetched_chunk.c_str(), prefetched->data(), prefetched->size(), 0) == 0) {
@@ -1008,7 +1008,7 @@ bool PushModuleFunction(lua_State *lua, const std::filesystem::path &file, std::
             return false;
         }
     }
-#ifndef __SWITCH__
+#if !(defined(__SWITCH__) || defined(__vita__))
     if (codegen) {
         luau_codegen_compile(lua, -1);
     }
@@ -1208,7 +1208,7 @@ lua_State *EnsureState() {
     if (state != nullptr) {
         return state;
     }
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
     script_prefetch.Start();
 #endif
     state = luaL_newstate();
@@ -1236,12 +1236,12 @@ lua_State *EnsureState() {
     luaL_sandbox(state);
     // iOS lets an app make no executable memory without a JIT entitlement a sideloaded app does not get, so the
     // scripts stay interpreted there.
-#if defined(__SWITCH__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+#if defined(__SWITCH__) || defined(__vita__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
     codegen = false;
 #else
     codegen = luau_codegen_supported() != 0;
 #endif
-#ifndef __SWITCH__
+#if !(defined(__SWITCH__) || defined(__vita__))
     if (codegen) {
         luau_codegen_create(state);
     }

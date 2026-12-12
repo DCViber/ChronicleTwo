@@ -23,7 +23,12 @@ if(NOT CT_SYMBOLS STREQUAL "off")
         list(APPEND ct_debug_options -gdwarf -gcodeview)
         target_link_options(darkchronicle PRIVATE -Wl,--pdb=)
     endif()
-    list(APPEND ct_debug_options $<$<CONFIG:Release,MinSizeRel>:-gline-tables-only>)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        list(APPEND ct_debug_options $<$<CONFIG:Release,MinSizeRel>:-gline-tables-only>)
+    else()
+        # GCC (VitaSDK): -g1 is its nearest to line tables only.
+        list(APPEND ct_debug_options $<$<CONFIG:Release,MinSizeRel>:-g1>)
+    endif()
     target_compile_options(ct_options INTERFACE ${ct_debug_options})
     target_compile_options(ct_host PRIVATE ${ct_debug_options})
 

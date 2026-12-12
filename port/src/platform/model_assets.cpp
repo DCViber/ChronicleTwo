@@ -704,7 +704,8 @@ std::shared_ptr<Document> Read(const std::filesystem::path &relative, bool allow
 /**
  * Allocates value-initialized native objects in the game's persistent model arena.
  */
-static_assert(sizeof(CEffectCtrl) == 0x310);
+// 0x300 on 32-bit hosts (the PS Vita); 64-bit pointers widen it to 0x310.
+static_assert(sizeof(CEffectCtrl) == (sizeof(void *) == 8 ? 0x310 : 0x300));
 static_assert(std::is_trivially_destructible_v<EffectTypeTriple>);
 static_assert(std::is_pointer_v<decltype(CEffectCtrl::texture)>);
 

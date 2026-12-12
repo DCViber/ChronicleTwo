@@ -190,7 +190,8 @@ public:
     mgCFace *next;         /**< Following primitive of the same material, or NULL. */
 };
 
-static_assert(sizeof(mgCFace) == 0x20);
+// 0x14 on the PS2 and other 32-bit hosts (the PS Vita); 64-bit pointers widen it to 0x20.
+static_assert(sizeof(mgCFace) == (sizeof(void *) == 8 ? 0x20 : 0x14));
 
 /**
  *

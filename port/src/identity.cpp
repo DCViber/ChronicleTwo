@@ -11,7 +11,7 @@
 
 void GameSetIdentity() {
     SettingsSetEnvPrefix("DC2");
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
     setenv("DC2_DATA", "data", 0);
     setenv("DC2_SAVE", "saves", 0);
 #endif

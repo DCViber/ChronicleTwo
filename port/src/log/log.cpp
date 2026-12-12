@@ -436,7 +436,7 @@ quill::BackendOptions PortBackendOptions() {
     return options;
 }
 
-#if !defined(_WIN32) && !defined(__SWITCH__)
+#if !defined(_WIN32) && !defined(__SWITCH__) && !defined(__vita__)
 /** Whether the parent process restarts the backend after a fork. */
 bool g_restart_after_fork = false;
 
@@ -488,7 +488,7 @@ public:
 
 void Start() {
     quill::Backend::start(PortBackendOptions());
-#if !defined(_WIN32) && !defined(__SWITCH__)
+#if !defined(_WIN32) && !defined(__SWITCH__) && !defined(__vita__)
     InstallForkHandlers();
 #endif
 
@@ -817,7 +817,7 @@ std::string_view LogSessionId() {
 #endif
         char text[32];
         std::strftime(text, sizeof text, "%Y%m%d-%H%M%S", &local);
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
         const auto suffix = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
         return std::format("{}-{:04x}", text, suffix & 0xffff);
 #else
