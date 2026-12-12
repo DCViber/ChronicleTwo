@@ -1,5 +1,7 @@
 #include "video/player.hpp"
 
+#include "platform/random_access_file.hpp"
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -75,8 +77,7 @@ public:
     static std::unique_ptr<EntryInput> Open(const vfs::Ref &file) {
         std::unique_ptr<EntryInput> input(new EntryInput);
         if (const auto range = vfs::Stored(file)) {
-            input->file_.open(range->file, std::ios::binary);
-            if (!input->file_) {
+            if (!input->file_.Open(range->file)) {
                 OpenFailure(file, "opening the archive stream", AVERROR(errno == 0 ? EIO : errno));
                 return nullptr;
             }
@@ -114,10 +115,7 @@ private:
             return AVERROR_EOF;
         }
         if (input->bytes_.empty()) {
-            input->file_.clear();
-            input->file_.seekg(static_cast<std::streamoff>(input->offset_ + input->position_));
-            input->file_.read(reinterpret_cast<char *>(buffer), count);
-            if (input->file_.gcount() != count) {
+            if (!input->file_.ReadAt(input->offset_ + input->position_, std::span(buffer, static_cast<std::size_t>(count)))) {
                 return AVERROR(EIO);
             }
         } else {
@@ -153,7 +151,7 @@ private:
         return target;
     }
 
-    std::ifstream             file_;         /**< Archive file holding a stored entry. */
+    kazarov::RandomAccessFile file_;         /**< Archive file holding a stored entry (64-bit offsets: the Vita's streams stop at 2 GiB). */
     std::vector<std::uint8_t> bytes_;        /**< Contents of a compressed entry. */
     std::uint64_t             offset_ = 0;   /**< Entry data offset within the archive file. */
     std::uint64_t             length_ = 0;   /**< Entry size in bytes. */

@@ -1,3 +1,5 @@
+#include "platform/random_access_file.hpp"
+
 #if defined(__SWITCH__) || defined(__vita__)
 #include "platform/zip_archive.hpp"
 #else
@@ -147,10 +149,9 @@ public:
         // registration reads thousands of PNG headers per area, so the archive stays open for them:
         // reopening a multi-gigabyte pack each time is slow, above all under on-access virus scanning.
         std::scoped_lock lock(prefix_mutex_);
-        if (!prefix_file_.is_open()) {
-            prefix_file_.open(file_, std::ios::binary);
+        if (!prefix_file_.IsOpen() && !prefix_file_.Open(file_)) {
+            return false;
         }
-        prefix_file_.clear();
 #if defined(__SWITCH__) || defined(__vita__)
         std::uint64_t offset = 0;
         try {
@@ -161,9 +162,7 @@ public:
 #else
         const auto offset = entry.offset;
 #endif
-        prefix_file_.seekg(static_cast<std::streamoff>(offset));
-        prefix_file_.read(reinterpret_cast<char *>(out.data()), static_cast<std::streamsize>(out.size()));
-        return prefix_file_ && static_cast<std::size_t>(prefix_file_.gcount()) == out.size();
+        return prefix_file_.ReadAt(offset, out);
     }
 
     std::string Stamp(std::size_t index) const override { return entries_.at(index).stamp; }
@@ -243,7 +242,7 @@ private:
     std::vector<Entry>                                                entries_;      /**< Entries in central-directory order. */
     std::unordered_map<std::string, std::size_t>                      index_;        /**< Folded names mapped to entries. */
     mutable std::mutex                                                prefix_mutex_; /**< Guards prefix_file_. */
-    mutable std::ifstream                                             prefix_file_;  /**< Archive handle for ReadPrefix. */
+    mutable kazarov::RandomAccessFile                                 prefix_file_;  /**< Archive handle for ReadPrefix (64-bit offsets on every platform). */
     mutable std::once_flag                                            listing_once_; /**< Builds the directory listing on first use. */
     mutable std::unordered_map<std::string, std::vector<vfs::Member>> listing_;      /**< Direct members per folded directory. */
 };

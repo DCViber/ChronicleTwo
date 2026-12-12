@@ -458,9 +458,13 @@ int Run(int argc, const char **argv) {
     window.fullscreen = true;
 #elifdef __vita__
     VitaDisplaySize(window.width, window.height);
-    window.fullscreen = true;
+    window.fullscreen = false; // the window fills the screen anyway; as sycorange's Chronicle port
 #endif
     window.vulkan = !offscreen;
+#ifdef __vita__
+    // The Vita has no Vulkan: its renderer (port/vita) draws through vitaGL, or nothing at all.
+    window.vulkan = false;
+#endif
 #ifdef __SWITCH__
     window.manual_background_lifecycle = !offscreen && !window.headless;
 #endif

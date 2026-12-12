@@ -24,6 +24,11 @@ function(ct_vita_host target)
     target_sources(${target} PRIVATE ${CT_VITA_DIR}/src/gfx_${CT_VITA_RENDERER}.cpp)
 endfunction()
 
+# Sources that use the game's headers (ct_port's include paths).
+function(ct_vita_port target)
+    target_sources(${target} PRIVATE ${CT_VITA_DIR}/src/exit_hook.cpp)
+endfunction()
+
 function(ct_vita_vpk target)
     kz_vita_vpk(${target} NAME "${KZ_VITA_APPLICATION_NAME}" TITLEID ${KZ_VITA_TITLEID} VERSION 00.01
         OUTPUT darkchronicle.vpk)
