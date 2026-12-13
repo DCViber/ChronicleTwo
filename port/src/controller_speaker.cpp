@@ -117,6 +117,14 @@ bool EnsureOpen() {
         CT_LOG_INFO(Audio, "controller speaker: iOS has no DualSense audio device; sounds stay on the main output");
     }
     return false;
+#elif defined(__vita__)
+    // No DualSense audio device on the PS Vita. Searching for one restarts SDL's audio subsystem beside the game's
+    // own sound every few seconds, which crashed there.
+    if (!g_tried) {
+        g_tried = true;
+        CT_LOG_INFO(Audio, "controller speaker: the PS Vita has no DualSense audio device; sounds stay on the main output");
+    }
+    return false;
 #endif
     const Uint64 now = SDL_GetTicks();
     if (g_tried && now - g_last_try < kRetryMs) {
