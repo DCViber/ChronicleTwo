@@ -29,7 +29,15 @@ function(ct_vita_port target)
     target_sources(${target} PRIVATE ${CT_VITA_DIR}/src/exit_hook.cpp)
 endfunction()
 
+# CT_VITA_VITAGL: vitaGL built from source (port/vita/README.md); VitaSDK's packaged one lacks
+# vglSetupRenderTargetScenesNum and vglSetFramebufferStoreLoadMode.
+set(CT_VITA_VITAGL "${CMAKE_SOURCE_DIR}/external/vitaGL/libvitaGL.a" CACHE FILEPATH "vitaGL library for the vgl renderer")
+
 function(ct_vita_vpk target)
+    if(CT_VITA_RENDERER STREQUAL "vgl")
+        target_link_libraries(${target} PRIVATE ${CT_VITA_VITAGL} vitashark SceShaccCgExt mathneon taihen_stub
+            SceShaccCg_stub SceGxm_stub SceDisplay_stub SceKernelDmacMgr_stub SceAppMgr_stub)
+    endif()
     kz_vita_vpk(${target} NAME "${KZ_VITA_APPLICATION_NAME}" TITLEID ${KZ_VITA_TITLEID} VERSION 00.01
         OUTPUT darkchronicle.vpk)
 endfunction()

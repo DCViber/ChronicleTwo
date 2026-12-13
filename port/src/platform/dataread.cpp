@@ -191,7 +191,13 @@ constexpr std::array<std::string_view, 4> kExcludedRootNames = {"manifest.txt", 
 struct IndexedFile {
     vfs::Ref    file;             /**< Data file supplying the bytes. */
     bool        replaced = false; /**< A datapack file stands in for the extracted one. */
-    std::string relative;         /**< Logical asset filename, including directory metadata files. */
+    std::string relative;         /**< Logical asset filename, when it is not file's own name (see Relative). */
+
+    /**
+     * The logical asset filename, including directory metadata files. Most files are their data file's own name,
+     * which the index does not copy (about 5 MB over the PS Vita's 86k files).
+     */
+    std::string Relative() const { return relative.empty() ? file.Name() : relative; }
 };
 
 std::unordered_map<std::string, IndexedFile> file_index;
@@ -450,7 +456,7 @@ const IndexedFile *Lookup(const std::string &key) {
 // finds the glTF by the buffer's registered name and reads it itself. A glTF bundle holds every action
 // its characters play and can be tens of megabytes, so it occupies one zeroed sector of the buffer.
 bool NameOnly(const IndexedFile &file) {
-    return file.relative.ends_with(".gltf");
+    return file.Relative().ends_with(".gltf");
 }
 
 std::optional<int> FileSize(const IndexedFile &file) {
@@ -467,7 +473,8 @@ std::optional<int> FileSize(const IndexedFile &file) {
 // Reads a whole file into a sector-padded buffer without recording the buffer, so it is safe off the main thread.
 int ReadUnregistered(const IndexedFile &file, void *buffer, std::size_t capacity) {
     CT_PROFILE_ZONE("Read asset");
-    CT_PROFILE_TEXT(file.relative.data(), file.relative.size());
+    const std::string relative = file.Relative();
+    CT_PROFILE_TEXT(relative.data(), relative.size());
     const std::optional<int> size = FileSize(file);
     if (!size) {
         return -1;
@@ -601,7 +608,7 @@ int ResolveFile(const char *name, const std::string &key, void *buffer, bool siz
                 return -1;
             }
             size = PatchScriptText(key, buffer, size);
-            TextureSourceRegister(buffer, file->relative, static_cast<std::size_t>(size));
+            TextureSourceRegister(buffer, file->Relative(), static_cast<std::size_t>(size));
         }
         return size;
     }
@@ -671,7 +678,8 @@ void BuildIndex(const std::shared_ptr<const vfs::Mount> &base, const fs::path &r
         std::string key = vfs::FoldKey(relative);
         auto        replacement = datapacks::Resolve(fs::path(std::u8string(relative.begin(), relative.end())));
         const bool  replaced = replacement.has_value();
-        file_index.insert_or_assign(std::move(key), IndexedFile{.file = replaced ? std::move(*replacement) : vfs::Ref(base, index), .replaced = replaced, .relative = std::move(relative)});
+        // The base file's own name is the relative name: only a replacement keeps a copy.
+        file_index.insert_or_assign(std::move(key), IndexedFile{.file = replaced ? std::move(*replacement) : vfs::Ref(base, index), .replaced = replaced, .relative = replaced ? std::move(relative) : std::string{}});
     }
     CT_LOG_INFO(Data, "dataread: indexed {} files under {}", file_index.size(), PathsDisplay(root));
 }
@@ -697,6 +705,9 @@ void DataReadIndex(const fs::path &root) {
         location = archive;
         try {
             base = ArchiveMountOpen(archive);
+#ifdef __vita__
+            vita_memmark::Report("data index", "archive", memory_mark);
+#endif
         } catch (const std::exception &exception) {
             CT_LOG_ERROR(Data, "dataread: {}: {}", PathsDisplay(archive), exception.what());
         }
@@ -708,8 +719,14 @@ void DataReadIndex(const fs::path &root) {
     } else {
         texture_catalog::Clear();
     }
+#ifdef __vita__
+    vita_memmark::Report("data index", "texture catalog", memory_mark);
+#endif
     datapacks::Load(base, data_root);
     texture_catalog::SetCandidateResolver(datapacks::Candidates);
+#ifdef __vita__
+    vita_memmark::Report("data index", "datapacks", memory_mark);
+#endif
     BuildIndex(base, location);
     CT_LOG_INFO(Data, "dataread: index ready in {:.3f} seconds",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
@@ -770,7 +787,7 @@ std::optional<vfs::Ref> DataReadFind(const char *game_name) {
 std::optional<std::string> DataReadAssetPath(const char *game_name) {
     if (game_name) {
         if (const auto *file = Lookup(IndexKey(game_name))) {
-            return file->relative;
+            return file->Relative();
         }
     }
     return std::nullopt;
@@ -984,7 +1001,7 @@ std::shared_ptr<dc2::io::FileReadState> ReadOwnedFile(std::string_view name, Own
             return {};
         }
         actual = static_cast<int>(read->storage.size());
-        read->source = file->relative;
+        read->source = file->Relative();
         read->storage.resize(std::max<std::size_t>(DATAREAD_SECTOR_SIZE, PaddedSize(read->storage.size())));
     } else {
         int expected = 0;
@@ -1216,7 +1233,7 @@ u_long128 *SearchFileCache(char *path, int *out_size) {
         *out_size = cached->size;
     }
     if (const auto *file = Lookup(IndexKey(path))) {
-        TextureSourceRegister(cached->address, file->relative, static_cast<std::size_t>(cached->size));
+        TextureSourceRegister(cached->address, file->Relative(), static_cast<std::size_t>(cached->size));
     }
     return cached->address;
 }

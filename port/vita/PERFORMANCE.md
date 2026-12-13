@@ -44,6 +44,31 @@ Underground Channel, start of floors 1 to 3 (`--jump dungeon:0:N --seed 1`):
 - Text is one 2D draw per letter: the tutorial box added about 250 draws; hovering an item in the inventory takes the
   menu from about 374 to 440-480 (Pete's observation).
 
+## First Vita measurement (PCH-1000, 2026-12-13, null renderer, first dungeon floor)
+
+`--perf-seconds 60` with `DC2_PERF_ZONES=1`, two runs that agree: about 9 ticks a second (113 ms a tick, worst
+142) against the 60 the game ticks at. The zone timers read the clock about 2,700 times a tick, so part of that
+may be the measuring itself; a run without zones gives the true rate. Where the tick went (inclusive, ms/tick):
+
+| Zone | ms/tick | calls/tick |
+|---|---|---|
+| Dungeon draw recording | 90.7 | 1 |
+| Draw visual (inside the above) | 52.8 | 192 |
+| Allocate native packet quadwords | 9.5 | 835 |
+| Resolve visual texture binding / group geometry / submit faces | 4.5 / 4.3 / 4.2 | 486 each |
+| Create visual render state | 3.5 | 185 |
+| Build native shadow mesh + topology | 3.0 | 8 |
+| Dungeon update (game logic) | 14.2 | 1 |
+| Monster host update (inside the above) | 7.5 | 1 |
+
+Without zones (same floor, same build): 14.4 ticks a second, 68 ms a tick (worst 89), so the zone timers cost
+about 45 ms a tick on the Vita and only their proportions are trustworthy. The game runs at about a quarter of
+its speed with nothing drawn.
+
+About 80% of the tick builds draw lists, which the null renderer then drops; the game's own logic is about 13%.
+So the first target is the draw recording path (`Draw visual` and the packet allocation under it), which is
+also where batching would land.
+
 ## Ideas, roughly in order of expected gain
 
 1. **Batch 2D draws in the Vita renderer.** Letters of one font, HUD and menu pieces with the same texture and state,
@@ -94,8 +119,10 @@ Underground Channel floor 1 after loading, 216 MB in use:
 | Everything else (fonts, scripts, sound, textures) | ~16 |
 
 Next candidates:
-1. The data index: about 680 bytes per file. Each name is stored four or five times (zip entry, mount entry, mount
-   lookup key, data index key, data index relative path) and every entry keeps a ~90-byte "stamp" string that could
-   be built when asked for. Target: well under 20 MB.
+1. The data index, 59.2 MB, about 680 bytes per file (86,597 files). Done 2026-12-13, now 31.6 MB: the archive mount
+   builds each entry's ~90-byte stamp when asked (`ArchiveMount::Stamp`) and on the Vita and Switch reads names from
+   the zip directory instead of a copy (43.8 → 20.1 MB); the data index keeps a file's relative name only when it
+   differs from the data file's own (15.4 → 11.5 MB). Both are general, upstream candidates. Left: the zip entry's
+   name, the mount's and the index's folded lookup keys (three strings a file), and unordered_map nodes.
 2. Max's 48 MB: whether the parsed glTF must stay alive after the game has built its own motion data from it.
 3. Map pieces: the same question per piece.

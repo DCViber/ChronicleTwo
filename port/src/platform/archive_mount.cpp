@@ -61,8 +61,8 @@ public:
         std::error_code error;
         const auto      size = fs::file_size(path, error);
         const auto      time = error ? fs::file_time_type{} : fs::last_write_time(path, error);
-        const auto      prefix = text + '|' + std::to_string(error ? 0 : size) + '|' +
-                                 std::to_string(error ? 0 : static_cast<long long>(time.time_since_epoch().count())) + '|';
+        stamp_prefix_ = text + '|' + std::to_string(error ? 0 : size) + '|' +
+                        std::to_string(error ? 0 : static_cast<long long>(time.time_since_epoch().count())) + '|';
         for (std::size_t index = 0; index < count; ++index) {
             auto &entry = entries_[index];
 #if defined(__SWITCH__) || defined(__vita__)
@@ -79,20 +79,21 @@ public:
             entry.offset = kazarov::archive_entry_data_offset(archive, index);
             const auto crc = kazarov::archive_entry_crc(archive, index);
 #endif
+#if !defined(__SWITCH__) && !defined(__vita__)
             entry.name.assign(name.data(), name.size());
-            entry.stamp = prefix + std::to_string(crc) + '|' +
-                          std::to_string(entry.size) + '|' + std::to_string(entry.offset);
-            if (!index_.emplace(vfs::FoldKey(entry.name), index).second) {
-                throw std::runtime_error("paths differ only by ASCII case: " + entry.name);
+#endif
+            entry.crc = crc;
+            if (!index_.emplace(vfs::FoldKey(std::string_view(name.data(), name.size())), index).second) {
+                throw std::runtime_error("paths differ only by ASCII case: " + std::string(name.data(), name.size()));
             }
         }
     }
 
     std::size_t Count() const override { return entries_.size(); }
 
-    std::string Name(std::size_t index) const override { return entries_.at(index).name; }
+    std::string Name(std::size_t index) const override { return std::string(NameOf(index)); }
 
-    std::string Display(std::size_t index) const override { return label_ + '!' + entries_.at(index).name; }
+    std::string Display(std::size_t index) const override { return label_ + '!' + std::string(NameOf(index)); }
 
     std::optional<std::size_t> Find(std::string_view relative) const override {
         const auto found = index_.find(vfs::FoldKey(relative));
@@ -123,7 +124,7 @@ public:
         if (size == 0) {
             return true;
         }
-        CT_PROFILE_TEXT(entries_[index].name.data(), entries_[index].name.size());
+        CT_PROFILE_TEXT(NameOf(index).data(), NameOf(index).size());
         try {
 #if defined(__SWITCH__) || defined(__vita__)
             return archive_->Read(index, std::span(static_cast<std::uint8_t *>(buffer), size));
@@ -165,7 +166,11 @@ public:
         return prefix_file_.ReadAt(offset, out);
     }
 
-    std::string Stamp(std::size_t index) const override { return entries_.at(index).stamp; }
+    // Built on request: kept for every entry, the stamps were about 8 MB of the PS Vita's heap.
+    std::string Stamp(std::size_t index) const override {
+        const auto &entry = entries_.at(index);
+        return stamp_prefix_ + std::to_string(entry.crc) + '|' + std::to_string(entry.size) + '|' + std::to_string(entry.offset);
+    }
 
     std::optional<vfs::StoredRange> Stored(std::size_t index) const override {
         const auto &entry = entries_.at(index);
@@ -196,12 +201,25 @@ private:
      * One archive entry's name, location and stamp.
      */
     struct Entry {
-        std::string   name;           /**< Relative name in its original case. */
+#if !defined(__SWITCH__) && !defined(__vita__)
+        std::string name; /**< Relative name in its original case (the native archive keeps its own). */
+#endif
         std::uint64_t size = 0;       /**< Uncompressed size in bytes. */
         std::uint64_t offset = 0;     /**< Data offset within the archive file. */
+        std::uint32_t crc = 0;        /**< CRC-32 of the data, part of the stamp. */
         bool          stored = false; /**< Whether the data is uncompressed. */
-        std::string   stamp;          /**< Archive identity with the entry's CRC, size and offset. */
     };
+
+    /**
+     * An entry's relative name in its original case.
+     */
+    std::string_view NameOf(std::size_t index) const {
+#if defined(__SWITCH__) || defined(__vita__)
+        return archive_->Entries().at(index).name;
+#else
+        return entries_.at(index).name;
+#endif
+    }
 
     /**
      * Groups every entry and implied directory under its parent directory's folded name.
@@ -209,12 +227,13 @@ private:
     void BuildListing() const {
         CT_PROFILE_ZONE("List archive directories");
         std::unordered_map<std::string, std::unordered_map<std::string, vfs::Member>> members;
-        for (const auto &entry : entries_) {
-            std::size_t start = 0;
+        for (std::size_t index = 0; index < entries_.size(); ++index) {
+            const std::string entry_name(NameOf(index));
+            std::size_t       start = 0;
             while (true) {
-                const auto slash = entry.name.find('/', start);
-                const auto parent = vfs::FoldKey(std::string_view(entry.name).substr(0, start ? start - 1 : 0));
-                const auto name = entry.name.substr(start, slash == std::string::npos ? std::string::npos : slash - start);
+                const auto slash = entry_name.find('/', start);
+                const auto parent = vfs::FoldKey(std::string_view(entry_name).substr(0, start ? start - 1 : 0));
+                const auto name = entry_name.substr(start, slash == std::string::npos ? std::string::npos : slash - start);
                 auto      &children = members[parent];
                 if (slash == std::string::npos) {
                     children.insert_or_assign(vfs::FoldKey(name), vfs::Member{.name = name, .directory = false});
@@ -232,8 +251,9 @@ private:
         }
     }
 
-    fs::path    file_;  /**< Archive file. */
-    std::string label_; /**< Archive filename shown in diagnostics. */
+    fs::path    file_;         /**< Archive file. */
+    std::string label_;        /**< Archive filename shown in diagnostics. */
+    std::string stamp_prefix_; /**< Archive path, size and write time: the start of every entry's stamp. */
 #if defined(__SWITCH__) || defined(__vita__)
     std::optional<kazarov::ZipArchive> archive_; /**< Indexed native archive. */
 #else
