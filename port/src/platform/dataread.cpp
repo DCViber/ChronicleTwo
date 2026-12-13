@@ -1,4 +1,5 @@
 #include "common.h"
+#include "platform/vita_memmark.hpp"
 
 #include <eekernel.h>
 #include <libcdvd.h>
@@ -679,6 +680,9 @@ void BuildIndex(const std::shared_ptr<const vfs::Mount> &base, const fs::path &r
 
 void DataReadIndex(const fs::path &root) {
     CT_PROFILE_ZONE("Index game assets");
+#ifdef __vita__
+    const std::size_t memory_mark = vita_memmark::Now();
+#endif
     const auto start = std::chrono::steady_clock::now();
     TextureSourceClear();
     ClearExtents();
@@ -709,6 +713,9 @@ void DataReadIndex(const fs::path &root) {
     BuildIndex(base, location);
     CT_LOG_INFO(Data, "dataread: index ready in {:.3f} seconds",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+#ifdef __vita__
+    vita_memmark::Report("data index", "", memory_mark);
+#endif
 }
 
 std::size_t DataReadBufferSize(const void *buffer) {

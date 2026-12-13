@@ -12,7 +12,7 @@
 #include "platform/memory.hpp"
 
 u_long128 *ArenaRoot(const void *key, int quadwords, const char *name) {
-    const std::size_t bytes = static_cast<std::size_t>(quadwords) * sizeof(u_long128) * kArenaHeadroom;
+    const std::size_t bytes = static_cast<std::size_t>(ArenaScale(quadwords)) * sizeof(u_long128);
     unsigned char    *base = ArenaBlock(key, bytes);
 
     static std::vector<const void *> logged;

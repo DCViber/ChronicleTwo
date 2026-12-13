@@ -1568,7 +1568,7 @@ void MainLoop() {
     u_long128        *main_arena = ArenaRoot(&main_buffer, 0x1A0000, "MainBuffer");
 
     memory = GetMainStack();
-    memory->stSetBuffer(main_arena, 0x1A0000 * kArenaHeadroom);
+    memory->stSetBuffer(main_arena, ArenaScale(0x1A0000));
     memory->stReset();
     SaveData.Initialize();
     PlayTimeReset();
@@ -1621,7 +1621,7 @@ void MainLoop() {
     LoadGaijiImg();
     LoadFontTblBin();
     LoadNPCCfg();
-    InfoStack.stSetBuffer(ArenaRoot(PortInfoBuff, 5000, "InfoStack"), 5000 * kArenaHeadroom);
+    InfoStack.stSetBuffer(ArenaRoot(PortInfoBuff, 5000, "InfoStack"), ArenaScale(5000));
     LoadGameInfo(&InfoStack);
     InitPauseData();
     InitSaveData();
@@ -1639,7 +1639,7 @@ void MainLoop() {
     sndInitMngr();
     MainScene.InitSnd();
     SetCurrentDir(nullptr);
-    SystemSeStack.stSetBuffer(ArenaRoot(PortSystemSeBuff, 400, "SystemSeStack"), 400 * kArenaHeadroom);
+    SystemSeStack.stSetBuffer(ArenaRoot(PortSystemSeBuff, 400, "SystemSeStack"), ArenaScale(400));
     SystemSeStack.stReset();
     read_memory = GetMainStack();
     buffer_address = reinterpret_cast<std::uintptr_t>(read_memory->stack + read_memory->stack_used);
@@ -1694,7 +1694,7 @@ void MainLoop() {
                 static_assert(alignof(CSubGameData) <= alignof(u_long128));
                 PortSubGameSaveData = std::construct_at(reinterpret_cast<CSubGameData *>(main_arena));
             }
-            memory->stSetBuffer(&main_arena[kSubGameQuads], 0x1A0000 * kArenaHeadroom - kSubGameQuads);
+            memory->stSetBuffer(&main_arena[kSubGameQuads], ArenaScale(0x1A0000) - kSubGameQuads);
             memory->stReset();
         }
 

@@ -2047,7 +2047,7 @@ CEditHouse *CEditMap::eNewHouseInfo() {
 void CEditMap::CreateTable(mgCMemory * /*memory*/, int parts_max, int heap_size) {
     auto &storage = Storage(*this);
     // Every heap must fit at least one part's model, or a build would never find room.
-    storage.heap_quadwords = std::max(heap_size * kArenaHeadroom, kPartBuildRest * 2);
+    storage.heap_quadwords = std::max(ArenaScale(heap_size), kPartBuildRest * 2);
     storage.heaps_in_use = 0;
     for (mgCMemory &heap : storage.heaps) {
         heap.Init();

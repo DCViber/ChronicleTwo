@@ -3012,7 +3012,7 @@ bool CActiveMonster::Copy(CActiveMonster &dest, mgCMemory *memory) try {
     }
     if (memory != nullptr && memory->stack_used == 0 && IsActiveMonsterSlot(memory)) {
         const auto copy_quadwords = static_cast<std::size_t>(std::max(0, GetCopySize()));
-        const auto capacity = copy_quadwords * kArenaHeadroom + kMonsterScriptQuadwords + 4;
+        const auto capacity = ArenaScale(copy_quadwords) + kMonsterScriptQuadwords + 4;
         if (capacity > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
             dest.Initialize();
             return false;

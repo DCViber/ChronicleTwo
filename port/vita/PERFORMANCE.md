@@ -64,3 +64,38 @@ Underground Channel, start of floors 1 to 3 (`--jump dungeon:0:N --seed 1`):
 - Per-draw CPU cost through vitaGL on the Vita: measure with a synthetic test once the renderer is in.
 - Whether ChronicleTwo's Vulkan renderer already merges compatible 2D draws (the DRAWS counter would not show it).
 - sycorange's Chronicle Vita renderer reports 0 draws (its `ListStats` is a stub), so its counter cannot be compared.
+
+## Memory (Vita3K, 2026-12-13, `--jump dungeon:0:1`)
+
+The newlib heap is 270 MB. Measured with `--env KZ_VITA_MEMLOG=1` (memory marks around each model and the data
+index, `port/src/platform/vita_memmark.hpp`) and `KZ_VITA_MEMLOG=2` (every live heap block of 256 KB or more, with
+where it was allocated, in memlog.txt; `port/vita/tools/symbolize.sh` names them).
+
+Done so far:
+- PS2 memory pools at the Vita's 1.5x retail (`ArenaScale` everywhere; ChronicleTwo used the raw multiplier, 3x):
+  82 MB -> 42 MB.
+- Texture decode cache 64 MB -> 16 MB on the Vita.
+- Parsed model documents: the newest 4 kept on the Vita (every one ever read was kept).
+- glTF read in place (one copy fewer at load).
+- simdjson sizes its buffers from the document (`simdjson-vita-memory.patch`): Max's 13.7 MB glTF needed one
+  110 MB block plus 78 MB more; now a few tens of MB.
+
+Underground Channel floor 1 after loading, 216 MB in use:
+
+| What | MB |
+|---|---|
+| PS2 memory pools (arenas) | 42 |
+| Data index (86,597 files in data.zip) | 59 |
+| Max's model (mainchr/c01_base2: 1,150 animations, 61,758 accessors) | 48 |
+| Map pieces (302 glTF documents) | 28 |
+| Dungeon articles and effects (39) | 11 |
+| Monsters (3) | 6 |
+| Max's clothes, weapon, other parts | 6 |
+| Everything else (fonts, scripts, sound, textures) | ~16 |
+
+Next candidates:
+1. The data index: about 680 bytes per file. Each name is stored four or five times (zip entry, mount entry, mount
+   lookup key, data index key, data index relative path) and every entry keeps a ~90-byte "stamp" string that could
+   be built when asked for. Target: well under 20 MB.
+2. Max's 48 MB: whether the parsed glTF must stay alive after the game has built its own motion data from it.
+3. Map pieces: the same question per piece.

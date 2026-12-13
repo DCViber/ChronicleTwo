@@ -1389,7 +1389,7 @@ void mgCMemory::SetHeapMem(u_long128 *buffer, int size) {
         TextureSourceCopy(buffer, block, static_cast<std::size_t>(size) * sizeof(u_long128));
         DataReadCopyBuffer(buffer, block, static_cast<std::size_t>(size) * sizeof(u_long128));
         buffer = block;
-        size *= kArenaHeadroom;
+        size = ArenaScale(size);
     }
 
     // Signed on purpose: an unsigned compare would take a negative size as huge and map the terminator
@@ -1606,7 +1606,7 @@ void mgCMemory::stSetBuffer(u_long128 *buffer, int size) {
         }
         const NameCopy label = CopyName(name);
         buffer = ArenaRootFromBuffer(buffer, size, label.data());
-        size *= kArenaHeadroom;
+        size = ArenaScale(size);
     }
     const auto binding = BindingProof(*this, buffer, static_cast<std::size_t>(size) * sizeof(u_long128));
     if (!binding || !dc2::memory::BindingIndependentOf(*binding, *this)) {

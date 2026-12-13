@@ -34,7 +34,7 @@ template <std::size_t Count>
 void BindSoundScratch(mgCMemory &memory, u_long128 (&identity)[Count], const char *name) {
     static_assert(Count > 0 && Count <= static_cast<std::size_t>(std::numeric_limits<int>::max() / kArenaHeadroom));
     auto *root = ArenaRoot(identity, static_cast<int>(Count), name);
-    memory.stSetBuffer(root, static_cast<int>(Count) * kArenaHeadroom);
+    memory.stSetBuffer(root, ArenaScale(static_cast<int>(Count)));
 }
 
 bool SoundDestinationAligned(std::span<u8> destination) {

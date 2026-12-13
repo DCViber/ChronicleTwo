@@ -14,6 +14,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -40,6 +41,7 @@
 #include "platform/datapacks.hpp"
 #include "platform/legacy_encoding.hpp"
 #include "platform/model_assets.hpp"
+#include "platform/vita_memmark.hpp"
 #include "profile.hpp"
 #include "render/texture_runtime.hpp"
 #include "render/visual_mesh.hpp"
@@ -195,6 +197,26 @@ void EnterModelTextures(const std::shared_ptr<Document> &source, std::optional<s
  * Parsed documents shared by the model and its associated motion resources.
  */
 std::unordered_map<std::string, std::shared_ptr<Document>> documents;
+
+#ifdef __vita__
+/**
+ * Keys of documents, least recently used first. A parsed document of a main character runs to tens of megabytes, so
+ * the Vita keeps only the newest few; anything still using an older one holds it alive itself.
+ */
+std::list<std::string>   document_recency;
+constexpr std::size_t    kKeptDocuments = 4;
+
+void TouchDocument(const std::string &key) {
+    document_recency.remove(key);
+    document_recency.push_back(key);
+    while (document_recency.size() > kKeptDocuments) {
+        documents.erase(document_recency.front());
+        document_recency.pop_front();
+    }
+}
+#else
+void TouchDocument(const std::string &) {}
+#endif
 
 /**
  * Standard inverse-bind matrices shared by copied visuals through their weight arrays.
@@ -602,7 +624,52 @@ std::shared_ptr<const Json> ParseGameplay(const std::filesystem::path &gltf, std
 /**
  * Parses actual glTF bytes alongside explicit native gameplay semantics.
  */
-std::shared_ptr<Document> ReadBytes(std::span<const std::byte> bytes, const Json &custom, const std::filesystem::path &relative = {}, bool overlaid = false) {
+/** Spare bytes simdjson may read past the end of a JSON document; Read() leaves this many after each glTF it reads. */
+constexpr std::size_t kJsonPadding = 64;
+
+/**
+ * Hands fastgltf a document already in memory without copying it, when kJsonPadding readable bytes follow it;
+ * otherwise copies each padded read, as fastgltf's own buffer does. A main character's glTF is over 13 MB of JSON, and
+ * one copy fewer is what lets it load in the Vita's memory.
+ */
+class BorrowedGltf final : public fastgltf::GltfDataGetter {
+public:
+    BorrowedGltf(std::span<const std::byte> bytes, bool padded) : bytes_(bytes), padded_(padded) {}
+
+    void read(void *ptr, std::size_t count) override {
+        count = std::min(count, bytes_.size() - offset_);
+        std::memcpy(ptr, bytes_.data() + offset_, count);
+        offset_ += count;
+    }
+
+    fastgltf::span<std::byte> read(std::size_t count, std::size_t padding) override {
+        count = std::min(count, bytes_.size() - offset_);
+        auto *start = const_cast<std::byte *>(bytes_.data() + offset_);
+        offset_ += count;
+        if (padded_ && padding <= kJsonPadding && offset_ == bytes_.size()) {
+            return fastgltf::span<std::byte>(start, count);
+        }
+        scratch_.assign(count + padding, std::byte{0});
+        std::memcpy(scratch_.data(), start, count);
+        return fastgltf::span<std::byte>(scratch_.data(), count);
+    }
+
+    void reset() override { offset_ = 0; }
+    std::size_t bytesRead() override { return offset_; }
+    std::size_t totalSize() override { return bytes_.size(); }
+
+private:
+    std::span<const std::byte> bytes_;
+    bool                       padded_ = false;
+    std::size_t                offset_ = 0;
+    std::vector<std::byte>     scratch_;
+};
+
+/**
+ * Parses a glTF document. padded: kJsonPadding readable bytes follow bytes, so the parser can read it in place.
+ */
+std::shared_ptr<Document> ReadBytes(std::span<const std::byte> bytes, const Json &custom, const std::filesystem::path &relative = {}, bool overlaid = false,
+                                    bool padded = false) {
     CT_PROFILE_ZONE("Parse model document");
     if (bytes.empty()) {
         throw std::runtime_error("empty native glTF document");
@@ -610,13 +677,10 @@ std::shared_ptr<Document> ReadBytes(std::span<const std::byte> bytes, const Json
     if (custom.at("schema_version") != 1) {
         throw std::runtime_error("unsupported native gameplay schema");
     }
-    auto input = fastgltf::GltfDataBuffer::FromBytes(bytes.data(), bytes.size());
-    if (input.error() != fastgltf::Error::None) {
-        throw std::runtime_error("cannot read native glTF bytes");
-    }
+    BorrowedGltf     input(bytes, padded);
     fastgltf::Parser parser;
     // External buffers and images are resolved through datapack priority below, not by the parser.
-    auto parsed = parser.loadGltf(input.get(), {}, fastgltf::Options::None);
+    auto parsed = parser.loadGltf(input, {}, fastgltf::Options::None);
     if (parsed.error() != fastgltf::Error::None) {
         throw std::runtime_error("invalid glTF: " + std::string(fastgltf::getErrorMessage(parsed.error())));
     }
@@ -654,6 +718,9 @@ std::shared_ptr<Document> ReadBytes(std::span<const std::byte> bytes, const Json
 std::shared_ptr<Document> Read(const std::filesystem::path &relative, bool allow_standard = false) {
     CT_PROFILE_ZONE("Read model document");
     std::string error = "native glTF asset missing: " + relative.generic_string();
+#ifdef __vita__
+    const std::size_t mark = vita_memmark::Now();
+#endif
     for (const auto &path : datapacks::Candidates(relative)) {
         if (!vfs::Size(path)) {
             continue;
@@ -679,7 +746,9 @@ std::shared_ptr<Document> Read(const std::filesystem::path &relative, bool allow
             const auto stamp = path.Display() + '|' + vfs::Stamp(path);
             const auto key = stamp + '|' + (standard_only ? std::string("standard") : sidecar_identity);
             if (const auto found = documents.find(key); found != documents.end()) {
-                return found->second;
+                auto document = found->second;
+                TouchDocument(key);
+                return document;
             }
             std::vector<uint8_t> data;
             if (!datapacks::ReadFileBytes(path, data)) {
@@ -687,12 +756,20 @@ std::shared_ptr<Document> Read(const std::filesystem::path &relative, bool allow
             }
             datapacks::Trace("model.gltf_reads");
             datapacks::Trace("model.gltf_bytes", data.size());
-            auto document = ReadBytes(std::as_bytes(std::span(data)), *game, relative, datapacks::IsReplacement(path));
+            // Spare bytes after the JSON let the parser read it where it is (BorrowedGltf).
+            const auto size = data.size();
+            data.resize(size + kJsonPadding);
+            auto document = ReadBytes(std::as_bytes(std::span(data).first(size)), *game, relative, datapacks::IsReplacement(path), true);
             document->standard_only = standard_only;
             if (document->overlaid) {
                 document->source = stamp;
             }
             documents.emplace(key, document);
+            TouchDocument(key);
+#ifdef __vita__
+            data = {};
+            vita_memmark::Report("model", relative.generic_string().c_str(), mark);
+#endif
             return document;
         } catch (const std::exception &exception) {
             error = exception.what();
@@ -1571,6 +1648,9 @@ std::string PictureName(const texture_catalog::Entry &entry, const std::string &
 void Clear() {
     character_motion::Clear();
     documents.clear();
+#ifdef __vita__
+    document_recency.clear();
+#endif
     inverse_binds.clear();
     native_channels.clear();
     native_morphs.clear();

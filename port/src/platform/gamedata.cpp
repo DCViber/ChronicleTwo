@@ -1748,9 +1748,9 @@ int LoadGameDataAnalyze(char *name) {
 int CGameData::LoadItemSystemMes(int language) {
     // Cleared here on every language load: cursor rebinding elsewhere must keep live sound records.
     auto *root = ArenaRoot(&message_root, 0x280, "ItemMessages");
-    std::memset(root, 0, 0x2800 * kArenaHeadroom);
+    std::memset(root, 0, static_cast<std::size_t>(ArenaScale(0x280)) * sizeof(u_long128));
     mgCMemory memory;
-    memory.stSetBuffer(root, 0x280 * kArenaHeadroom);
+    memory.stSetBuffer(root, ArenaScale(0x280));
     const auto path = "menu/cfg7/comdatmes" + std::to_string(language) + ".cfg.json";
     if (auto messages = native_config::ReadGame<ItemMessages>(path.c_str(), "item_messages", ParseMessages)) {
         for (auto &message : messages->messages) {
