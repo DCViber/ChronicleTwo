@@ -12,8 +12,10 @@
 #include "object/menu/menu_presentation.hpp"
 #include "render/texture_runtime.hpp"
 #include "userdata.hpp"
+#include "platform/vita_memmark.hpp"
 
 void CMenuPosDataManage::MallocPallet(mgCMemory * /*unused*/) {
+    const std::size_t memory_mark = vita_memmark::Now();
     // Native atlases are RGBA, so the retail icon colour modes are built from their pixels rather
     // than from a PS2 CLUT.
     constexpr MgTextureColorMode modes[] = {MgTextureColorMode::IconHighlight,
@@ -26,6 +28,7 @@ void CMenuPosDataManage::MallocPallet(mgCMemory * /*unused*/) {
             item_icon_tex[mode + 1][sheet] = MgTextureCreateColorVariant(item_icon_tex[0][sheet], name, modes[mode]);
         }
     }
+    vita_memmark::Report("menu", "icon colour variants", memory_mark);
 }
 
 void CMenuPosDataManage::SearchTransPalletNo() {

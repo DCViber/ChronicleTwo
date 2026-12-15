@@ -56,6 +56,20 @@ static unsigned long long g_tick_wall_us = 0, g_last_begin_us = 0;
 static unsigned long long g_prof_slots[8] = {};
 static unsigned long long g_sub_us[8] = {}, g_d2_verts = 0;
 static GLuint g_cur_program = 0;
+static bool   g_mem_stats_broken = false; // vglMemFree unusable (Vita3K)
+// Testing switches, from the environment (args.txt: --env NAME=1). DC_VITA_FLAT: every mesh at full
+// brightness, no lighting or vertex colour. DC_VITA_NO_2D: 2D draws into the main image left out.
+static bool DebugFlag(const char *name) { const char *v = std::getenv(name); return v != nullptr && v[0] != '0'; }
+template <int N> static bool DebugFlagOnce(const char *name) { static const bool on = DebugFlag(name); return on; }
+// Read at first use: args.txt's --env settings are applied after static initialisation.
+#define g_debug_flat DebugFlagOnce<0>("DC_VITA_FLAT")
+#define g_debug_no_2d DebugFlagOnce<1>("DC_VITA_NO_2D")
+// DC_VITA_NO_CULL: no face culling at all (testing whether faces are culled the wrong way round).
+#define g_debug_no_cull DebugFlagOnce<2>("DC_VITA_NO_CULL")
+// DC_VITA_IDENTITY_BONES: skinned meshes drawn with identity bones (their rest pose).
+#define g_debug_identity_bones DebugFlagOnce<3>("DC_VITA_IDENTITY_BONES")
+// DC_VITA_GPU_SKIN: skin in the vertex shader (collapses bodies to a point for now) instead of on the CPU.
+#define g_debug_gpu_skin DebugFlagOnce<4>("DC_VITA_GPU_SKIN")
 static GLenum g_front_face = GL_CW;
 // Shadow volumes push their depth back by this many units, so a volume's end lying on the ground
 // fails the depth test against it; L + R + Left cycles it (testing).
@@ -130,6 +144,8 @@ static unsigned long long g_snap_why_overlap = 0, g_snap_why_other = 0;
 static std::map<std::string, unsigned long long> g_snap_names;
 static unsigned long long g_batched_draws = 0, g_batch_flushes = 0;
 static unsigned long long g_draws_discard = 0, g_draws_plain = 0;
+// prog0 mesh draws by lighting, for the frame summary: point lights, specular, other lit, unlit, skinned.
+static unsigned long long g_prog0_point = 0, g_prog0_real = 0, g_prog0_lit = 0, g_prog0_unlit = 0, g_prog0_skinned = 0;
 
 // --- The GL thread ---------------------------------------------------------------------------------
 // The tick's render and present run on a second core while the game works out the next tick. All GL
@@ -141,6 +157,13 @@ static std::mutex                        g_q_mutex;
 static std::condition_variable           g_q_cv, g_q_done;
 static std::deque<std::function<void()>> g_queue;
 static int                               g_q_pending = 0;
+// Bytes of texture updates copied and waiting for the GL thread. Animated textures change every tick;
+// when drawing falls behind the game they would pile up without end, so past kUploadBacklogMax the game
+// thread waits for the GL thread to work through them.
+static size_t                            g_upload_backlog = 0;
+static constexpr size_t                  kUploadBacklogMax = 4u * 1024 * 1024;
+static unsigned long long                g_upload_waits = 0;
+static std::atomic<SceUID>               g_gl_thread_id{-1};
 static std::atomic<int>                  g_canonical_inflight{0};
 // Even pacing: how long the GL thread takes for a picture, start of the render to the end of its
 // present (the GPU included), smoothed; pictures are drawn every N ticks with N from that, so they
@@ -356,6 +379,7 @@ static unsigned long long                g_busy_skips = 0;
 
 static void *GlWorkerMain(void *) {
     sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_1); // 0: this thread
+    g_gl_thread_id = sceKernelGetThreadId();
     for (;;) {
         std::function<void()> job;
         {
@@ -1020,6 +1044,11 @@ void PresentImage(VglTexture *image) {
                      static_cast<unsigned long long>(S().frames), static_cast<unsigned long long>(S().draws_this_frame),
                      static_cast<unsigned long>(S().textures.size()), static_cast<unsigned long long>(S().skipped_target),
                      static_cast<unsigned long long>(S().skipped_texture), static_cast<unsigned long long>(S().skipped_other));
+        std::fprintf(stderr, "gfx: prog0 draws since last: %llu point-lit, %llu specular, %llu other lit, %llu unlit, %llu skinned\n",
+                     g_prog0_point, g_prog0_real, g_prog0_lit, g_prog0_unlit, g_prog0_skinned);
+        g_prog0_point = g_prog0_real = g_prog0_lit = g_prog0_unlit = g_prog0_skinned = 0;
+        std::fprintf(stderr, "gfx: texture updates: game waited for the GL thread %llu times since last\n", g_upload_waits);
+        g_upload_waits = 0;
         {
             size_t texture_bytes = 0, target_bytes = 0, targets = 0, meshes_bytes = 0;
             for (const auto &[handle, t] : S().textures) {
@@ -1092,7 +1121,7 @@ void CreateTargetGl(VglTexture &texture) {
     }
     // Colour and depth need about 8 bytes a pixel; keep a margin for the game's textures.
     const size_t need = static_cast<size_t>(w) * h * 8 + 2 * 1024 * 1024;
-    if (vglMemFree(VGL_MEM_VRAM) + vglMemFree(VGL_MEM_RAM) < need) {
+    if (!g_mem_stats_broken && vglMemFree(VGL_MEM_VRAM) + vglMemFree(VGL_MEM_RAM) < need) {
         std::fprintf(stderr, "gfx: no memory for a %dx%d render target (vram free %.1f MB, ram %.1f MB, %u spares)\n",
                      w, h, vglMemFree(VGL_MEM_VRAM) / 1048576.0, vglMemFree(VGL_MEM_RAM) / 1048576.0,
                      static_cast<unsigned>(g_spare_targets.size()));
@@ -1136,6 +1165,15 @@ void CreateTargetGl(VglTexture &texture) {
     vglSetFramebufferStoreLoadMode(texture.fbo, GL_FALSE, GL_FALSE);
     texture.keeps_depth = false;
     texture.loads_depth = false;
+    if (share && !texture.info.frame_target) {
+        // Sharing the scene's depth (the character outline, the depth of field's "beyond" image) means
+        // testing against what the main image stored: load it at each scene from the start. Waiting for
+        // this target's own first store (KeepDepthNow) tested every character against an empty depth
+        // and drew none of them.
+        vglSetFramebufferStoreLoadMode(texture.fbo, GL_TRUE, GL_TRUE);
+        texture.keeps_depth = true;
+        texture.loads_depth = true;
+    }
     GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     static int logged = 0;
     if (logged++ < 200) {
@@ -1377,8 +1415,10 @@ void ApplyBlend(const DrawState &state) {
         default: break;
     }
     glEnable(GL_BLEND);
-    glBlendEquation(eq);
-    glBlendFunc(sf, df);
+    // The GS blends colour only: the destination alpha becomes the source's, as Kazarov's pipelines do
+    // (ONE, ZERO). Blended alpha left characters drawn into the outline target too faint to show.
+    glBlendEquationSeparate(eq, GL_FUNC_ADD);
+    glBlendFuncSeparate(sf, df, GL_ONE, GL_ZERO);
 }
 
 // A rect on the bound target that reaches a side of the logical frame goes on to the picture's edge
@@ -1432,12 +1472,15 @@ void ApplyState(const DrawState &state) {
     } else {
         glDisable(GL_SCISSOR_TEST);
     }
-    GLboolean all = state.color_write_mask ? GL_TRUE : GL_FALSE;
-    glColorMask(all, all, all, all);
+    // Per channel: the outline pass (mg outline) writes alpha alone; all-or-nothing painted its quad over
+    // every character.
+    const uint8_t mask = state.color_write_mask;
+    glColorMask((mask & kWriteRed) ? GL_TRUE : GL_FALSE, (mask & kWriteGreen) ? GL_TRUE : GL_FALSE,
+                (mask & kWriteBlue) ? GL_TRUE : GL_FALSE, (mask & kWriteAlpha) ? GL_TRUE : GL_FALSE);
     // Faces: the game's front faces are counter-clockwise on a y-down target; our targets hold the
     // same image drawn y up, so GL sees them clockwise.
     const bool volume = state.stencil_test && state.color_write_mask == 0 && state.cull != CullMode::None && g_volume_mode != 0;
-    if (state.cull == CullMode::None || volume) {
+    if (state.cull == CullMode::None || volume || g_debug_no_cull) {
         glDisable(GL_CULL_FACE);
     } else {
         glEnable(GL_CULL_FACE);
@@ -1548,8 +1591,22 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
     // vglInitExtended returns whether it fell back to a smaller resolution, not whether it worked.
     // 12 MB of user memory stays outside vitaGL: the GPU driver takes the memory for each new render
     // target size from it (sceGxmCreateRenderTarget), and with 1 MB entering a dungeon failed to make one.
-    if (vglInitExtended(8 * 1024 * 1024, kScreenWidth, kScreenHeight, 12 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE)) {
+    // DC_VITA_VGL_KEEP_CDRAM_MB leaves that much video memory outside vitaGL (testing: Vita3K gave vitaGL
+    // no video memory when it asked for all of it).
+    int keep_cdram = 0;
+    if (const char *keep = std::getenv("DC_VITA_VGL_KEEP_CDRAM_MB")) keep_cdram = std::atoi(keep) * 1024 * 1024;
+    if (vglInitWithCustomThreshold(8 * 1024 * 1024, kScreenWidth, kScreenHeight, 12 * 1024 * 1024, keep_cdram, 0,
+                                   0x8C6000 /* SCE_KERNEL_MAX_MAIN_CDIALOG_MEM_SIZE: keep all, as vglInitExtended */, SCE_GXM_MULTISAMPLE_NONE)) {
         std::fprintf(stderr, "gfx: vitaGL fell back to a smaller resolution than 960x544\n");
+    }
+    std::fprintf(stderr, "gfx: vitaGL memory after start: video %.1f MB, ram %.1f MB, phycont %.1f MB (kept %d MB video back)\n",
+                 vglMemFree(VGL_MEM_VRAM) / 1048576.0, vglMemFree(VGL_MEM_RAM) / 1048576.0,
+                 vglMemFree(VGL_MEM_PHYCONT) / 1048576.0, keep_cdram / (1024 * 1024));
+    // Vita3K lacks sceClibMspaceMallocStats, which vglMemFree uses, and returns nonsense: more video
+    // memory than the Vita has. Then only a failed allocation says there is no room.
+    if (vglMemFree(VGL_MEM_VRAM) > 128u * 1024 * 1024) {
+        g_mem_stats_broken = true;
+        std::fprintf(stderr, "gfx: vitaGL's free-memory figures are impossible (Vita3K?); not checking them\n");
     }
     // No wait for the vertical blank at a swap: the game's clock paces the ticks, and a frame that
     // just misses a blank would otherwise wait a whole extra one (30 fps when 50 were possible).
@@ -1816,9 +1873,25 @@ bool UpdateTexture(TextureHandle handle, uint32_t mip, uint32_t x, uint32_t y, u
         std::memcpy(copy->data() + static_cast<size_t>(row) * w * bpp,
                     static_cast<const uint8_t *>(pixels) + static_cast<size_t>(row) * stride * bpp, static_cast<size_t>(w) * bpp);
     }
+    const size_t bytes = copy->size();
+    const bool   counted = g_worker_on && sceKernelGetThreadId() != g_gl_thread_id.load();
+    if (counted) {
+        std::unique_lock lock(g_q_mutex);
+        if (g_upload_backlog + bytes > kUploadBacklogMax && g_upload_backlog > 0) {
+            g_upload_waits++;
+            g_q_done.wait(lock, [bytes] { return g_upload_backlog + bytes <= kUploadBacklogMax || g_upload_backlog == 0; });
+        }
+        g_upload_backlog += bytes;
+    }
     GlEnqueue([=] {
-        GlLock lock(g_gl_mutex);
-        UpdateTextureGl(handle, 0, x, y, w, h, copy->data(), w);
+        {
+            GlLock lock(g_gl_mutex);
+            UpdateTextureGl(handle, 0, x, y, w, h, copy->data(), w);
+        }
+        if (counted) {
+            std::lock_guard lock(g_q_mutex);
+            g_upload_backlog -= bytes;
+        }
     });
     return true;
 }
@@ -2218,6 +2291,7 @@ unsigned long long g_wide_stretched = 0, g_wide_flanked = 0;
 
 void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const TextureBinding &binding,
                 const DrawState &state) {
+    if (g_debug_no_2d && S().target == kMainTarget) return;
     // A HUD piece anchored to a side (UiAnchor) moves out to that side of the wide picture, as far as
     // its anchor's widest aspect allows, and is not stretched or flanked.
     if (g_exec_side.x != 0 && S().ready && g_wide && S().target == kMainTarget) {
@@ -2345,6 +2419,7 @@ void Prog0Color(const Vertex3D &v, const Prog0Constants &p0, uint32_t face, floa
         for (int c = 0; c < 4; c++) color[c] = std::min(p0.object_color[c] * D[c], 255.0f);
     } else {
         const float *W = p0.model_world; // columns
+        float Ls[4][3], S_[4];
         for (int c = 0; c < 4; c++) color[c] = p0.ambient[c] * D[c];
         for (int l = 0; l < 4; l++) {
             float lw[3] = {p0.light_direction[0][l], p0.light_direction[1][l], p0.light_direction[2][l]};
@@ -2354,6 +2429,41 @@ void Prog0Color(const Vertex3D &v, const Prog0Constants &p0, uint32_t face, floa
             if (len > 0) for (float &c : L) c /= len;
             float s = std::max(0.0f, L[0] * v.normal[0] + L[1] * v.normal[1] + L[2] * v.normal[2]);
             for (int c = 0; c < 4; c++) color[c] += p0.light_color[l][c] * D[c] * s;
+            Ls[l][0] = L[0]; Ls[l][1] = L[1]; Ls[l][2] = L[2];
+            S_[l] = s;
+        }
+        const float *P = v.position, *N = v.normal;
+        if ((p0.flags & kProg0PointLights) != 0) {
+            float pw[3], nw[3];
+            for (int k = 0; k < 3; k++) {
+                pw[k] = W[k] * P[0] + W[4 + k] * P[1] + W[8 + k] * P[2];
+                nw[k] = W[k] * N[0] + W[4 + k] * N[1] + W[8 + k] * N[2];
+            }
+            const float nn = nw[0] * nw[0] + nw[1] * nw[1] + nw[2] * nw[2];
+            const float inv_n = nn > 0 ? 1.0f / std::sqrt(nn) : 0.0f;
+            for (int k = 0; k < 4; k++) {
+                const float d[3] = {p0.point_light[k][0] - pw[0], p0.point_light[k][1] - pw[1], p0.point_light[k][2] - pw[2]};
+                const float dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                const float inv_d = dd > 0 ? 1.0f / std::sqrt(dd) : 0.0f;
+                const float cosine = std::max(0.0f, d[0] * nw[0] + d[1] * nw[1] + d[2] * nw[2]) * inv_d * inv_n;
+                const float a = p0.point_light[k][3] * inv_d;
+                const float att = std::min(1.0f, a * a);
+                for (int c = 0; c < 4; c++) color[c] += p0.point_color[k][c] * D[c] * (cosine * att);
+            }
+        } else if ((p0.flags & kProg0Real) != 0) {
+            const float V[3] = {p0.eye[0] - P[0], p0.eye[1] - P[1], p0.eye[2] - P[2]};
+            const float vv = V[0] * V[0] + V[1] * V[1] + V[2] * V[2];
+            const float inv_v = vv > 0 ? 1.0f / std::sqrt(vv) : 0.0f;
+            const float vn = V[0] * N[0] + V[1] * N[1] + V[2] * N[2];
+            const uint32_t n = p0.specular_power == 0 ? 32u : std::min(p0.specular_power, 32u);
+            for (int l = 0; l < 4; l++) {
+                const float ln = Ls[l][0] * N[0] + Ls[l][1] * N[1] + Ls[l][2] * N[2];
+                const float lit = std::min(1.0f, 1.0e4f * S_[l]);
+                float r = std::max(0.0f, 2.0f * vn * ln - (Ls[l][0] * V[0] + Ls[l][1] * V[1] + Ls[l][2] * V[2])) * inv_v;
+                float x = r * r;
+                for (uint32_t j = 0; j < n; j++) x = std::min(x * x, 3.40282347e38f);
+                for (int c = 0; c < 4; c++) color[c] += p0.light_color[l][c] * p0.specular[c] * (lit * x);
+            }
         }
         for (float &c : color) c = std::min(c, 255.0f);
     }
@@ -2371,6 +2481,25 @@ void Prog0Color(const Vertex3D &v, const Prog0Constants &p0, uint32_t face, floa
 // --- The mesh shader: mesh.vert / mesh_prog0.vert's colour maths on the GPU --------------------------
 
 const char *kMeshVertexCg = R"(
+float4 PointLight(float4 pl, float4 pc, float3 pw, float3 nw, float inv_n)
+{
+    float3 d = pl.xyz - pw;
+    float dd = dot(d, d);
+    float inv_d = dd > 0.0 ? rsqrt(dd) : 0.0;
+    float cosine = max(0.0, dot(d, nw)) * inv_d * inv_n;
+    float a = pl.w * inv_d;
+    return pc * (cosine * min(1.0, a * a));
+}
+
+float4 Specular(float3 l, float4 sc, float3 n, float3 V, float vn, float inv_v, float e)
+{
+    float ln = dot(l, n);
+    float lit = min(1.0, 1.0e4 * max(0.0, ln));
+    float r = max(0.0, 2.0 * vn * ln - dot(l, V)) * inv_v;
+    float x = r > 0.0 ? min(pow(r, e), 3.0e38) : 0.0;
+    return sc * (lit * x);
+}
+
 void main(float3 position, float3 normal, float2 texcoord, float4 color,
 #if SKINNED
           float4 skin_weight, float4 skin_bone, uniform float4 bones[96],
@@ -2383,6 +2512,9 @@ void main(float3 position, float3 normal, float2 texcoord, float4 color,
           uniform float4 l0, uniform float4 l1, uniform float4 l2, uniform float4 l3,
           uniform float4 c0, uniform float4 c1, uniform float4 c2, uniform float4 c3,
           uniform float4 base, uniform float4 unlit, uniform float4 params,
+          uniform float4 params4, uniform float4 mw0, uniform float4 mw1, uniform float4 mw2, uniform float4 eye,
+          uniform float4 pl0, uniform float4 pl1, uniform float4 pl2, uniform float4 pl3,
+          uniform float4 pc0, uniform float4 pc1, uniform float4 pc2, uniform float4 pc3,
           float4 out gl_Position : POSITION, float4 out vcolor : COLOR, float2 out vtex : TEXCOORD0,
           float out vfog : TEXCOORD1, float3 out vclip : TEXCOORD2)
 {
@@ -2391,7 +2523,9 @@ void main(float3 position, float3 normal, float2 texcoord, float4 color,
     float3 N = float3(0.0, 0.0, 0.0);
     for (int i = 0; i < 4; i++) {
         float w = skin_weight[i];
-        int b = (int)min(skin_bone[i], 31.0) * 3;
+        // The bone slot comes normalised (U8N): non-normalised bytes reached the shader as garbage on
+        // the Vita, clamped to the unused slot 31, and collapsed every skinned body to a point.
+        int b = (int)min(floor(skin_bone[i] * 255.0 + 0.5), 31.0) * 3;
         float4 r0 = bones[b];
         float4 r1 = bones[b + 1];
         float4 r2 = bones[b + 2];
@@ -2418,6 +2552,29 @@ void main(float3 position, float3 normal, float2 texcoord, float4 color,
         c += c1 * max(dot(n, l1.xyz), 0.0);
         c += c2 * max(dot(n, l2.xyz), 0.0);
         c += c3 * max(dot(n, l3.xyz), 0.0);
+        if (params4.x > 1.5) {
+            // kProg0PointLights (mesh_prog0.vert): pl = position relative to the object, w = power;
+            // pc = colour * diffuse. The model's rotation only: the lights are relative to its origin.
+            float3 pw = mw0.xyz * position.x + mw1.xyz * position.y + mw2.xyz * position.z;
+            float3 nw = mw0.xyz * normal.x + mw1.xyz * normal.y + mw2.xyz * normal.z;
+            float nn = dot(nw, nw);
+            float inv_n = nn > 0.0 ? rsqrt(nn) : 0.0;
+            c += PointLight(pl0, pc0, pw, nw, inv_n);
+            c += PointLight(pl1, pc1, pw, nw, inv_n);
+            c += PointLight(pl2, pc2, pw, nw, inv_n);
+            c += PointLight(pl3, pc3, pw, nw, inv_n);
+        } else if (params4.x > 0.5) {
+            // kProg0Real: Phong specular. The VU squares r*r n times, which is pow(r, params4.y = 2^(n+1)).
+            // c0..c3 are light * diffuse, so the specular colours ride in pc0..pc3 (light * specular).
+            float3 V = eye.xyz - position;
+            float vv = dot(V, V);
+            float inv_v = vv > 0.0 ? rsqrt(vv) : 0.0;
+            float vn = dot(V, n);
+            c += Specular(l0.xyz, pc0, n, V, vn, inv_v, params4.y);
+            c += Specular(l1.xyz, pc1, n, V, vn, inv_v, params4.y);
+            c += Specular(l2.xyz, pc2, n, V, vn, inv_v, params4.y);
+            c += Specular(l3.xyz, pc3, n, V, vn, inv_v, params4.y);
+        }
         c = min(c, params.w);
     }
     if (params.y > 0.5) {
@@ -2489,7 +2646,7 @@ float4 main(float4 vcolor : COLOR, float2 vtex : TEXCOORD0, float vfog : TEXCOOR
 
 struct MeshProgram {
     GLuint program = 0;
-    GLint  m[4], n[3], l[4], c[4], base, unlit, params, params2, fparams, tex, bones, w0, w1, fogp, fogcol, cp0, cp1, params3, s[4];
+    GLint  m[4], n[3], l[4], c[4], pl[4], pc[4], mw[3], params4, eye, base, unlit, params, params2, fparams, tex, bones, w0, w1, fogp, fogcol, cp0, cp1, params3, s[4];
     bool   tried = false;
 };
 // Plain and skinned, each with and without the fragment discards (clip planes, alpha test): a shader
@@ -2538,7 +2695,12 @@ bool MeshProgramReady(bool skinned = false, bool discards = true) {
         std::snprintf(name, sizeof name, "l%d", i); p.l[i] = glGetUniformLocation(p.program, name);
         std::snprintf(name, sizeof name, "c%d", i); p.c[i] = glGetUniformLocation(p.program, name);
         if (i < 3) { std::snprintf(name, sizeof name, "n%d", i); p.n[i] = glGetUniformLocation(p.program, name); }
+        std::snprintf(name, sizeof name, "pl%d", i); p.pl[i] = glGetUniformLocation(p.program, name);
+        std::snprintf(name, sizeof name, "pc%d", i); p.pc[i] = glGetUniformLocation(p.program, name);
+        if (i < 3) { std::snprintf(name, sizeof name, "mw%d", i); p.mw[i] = glGetUniformLocation(p.program, name); }
     }
+    p.params4 = glGetUniformLocation(p.program, "params4");
+    p.eye = glGetUniformLocation(p.program, "eye");
     p.base = glGetUniformLocation(p.program, "base");
     p.unlit = glGetUniformLocation(p.program, "unlit");
     p.params = glGetUniformLocation(p.program, "params");
@@ -2607,7 +2769,7 @@ void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float
                 for (int row = 0; row < 3; row++) bone[row][row] = 1.0f;
             return palette;
         }();
-        const Prog0Palette *palette = g_palette != nullptr ? g_palette : &identity;
+        const Prog0Palette *palette = g_palette != nullptr && !g_debug_identity_bones ? g_palette : &identity;
         glUniform4fv(p.bones, kProg0Bones * 3, &palette->bones[0][0][0]);
     }
     for (int i = 0; i < 4; i++) glUniform4fv(p.m[i], 1, projection + i * 4);
@@ -2666,7 +2828,51 @@ void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float
         params[2] = 1.0f / 255.0f;
         params[3] = 255.0f;
     }
+    if (g_debug_flat) {
+        // GS 1.0 for prog0 (128 of 255), mesh.vert's 1.0 for the rest; alpha as full.
+        const float one = p0 != nullptr ? 128.0f : 1.0f;
+        const float flat[4] = {one, one, one, one};
+        glUniform4fv(p.unlit, 1, flat);
+        params[0] = 0.0f;
+        params[1] = 0.0f;
+    }
     glUniform4fv(p.params, 1, params);
+    {
+        // params4.x: 0 neither, 1 specular (kProg0Real), 2 point lights; .y the specular exponent.
+        float params4[4] = {0, 0, 0, 0};
+        if (p0 != nullptr) {
+            if (skinned) g_prog0_skinned++;
+            if (params[0] < 0.5f) g_prog0_unlit++;
+            else if ((p0->flags & kProg0PointLights) != 0) g_prog0_point++;
+            else if ((p0->flags & kProg0Real) != 0) g_prog0_real++;
+            else g_prog0_lit++;
+        }
+        if (p0 != nullptr && params[0] > 0.5f) {
+            const float *D = p0->diffuse;
+            if ((p0->flags & kProg0PointLights) != 0) {
+                params4[0] = 2.0f;
+                for (int k = 0; k < 4; k++) {
+                    float col[4];
+                    for (int c = 0; c < 4; c++) col[c] = p0->point_color[k][c] * D[c];
+                    glUniform4fv(p.pl[k], 1, p0->point_light[k]);
+                    glUniform4fv(p.pc[k], 1, col);
+                }
+                for (int i = 0; i < 3; i++) glUniform4fv(p.mw[i], 1, p0->model_world + i * 4);
+            } else if ((p0->flags & kProg0Real) != 0) {
+                params4[0] = 1.0f;
+                // Power 0 is the VU's 65536-pass loop; 32 passes saturate the same way.
+                const uint32_t n = p0->specular_power == 0 ? 32u : std::min(p0->specular_power, 32u);
+                params4[1] = std::ldexp(1.0f, static_cast<int>(n) + 1);
+                for (int k = 0; k < 4; k++) {
+                    float col[4];
+                    for (int c = 0; c < 4; c++) col[c] = p0->light_color[k][c] * p0->specular[c];
+                    glUniform4fv(p.pc[k], 1, col);
+                }
+                glUniform4fv(p.eye, 1, p0->eye);
+            }
+        }
+        glUniform4fv(p.params4, 1, params4);
+    }
     static constexpr float kFuncCode[] = {1, 2, 3, 4, 5, 6, 7, 8}; // AlphaFunc order, as kFuncs
     float fparams[4] = {textured ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
     if (state.alpha_test && state.alpha_func != AlphaFunc::Always) {
@@ -2690,7 +2896,7 @@ void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float
         glEnableVertexAttribArray(4);
         glEnableVertexAttribArray(5);
         glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, stride, base_pointer + sizeof(Vertex3D) + offsetof(Prog0Skin, weight));
-        glVertexAttribPointer(5, 4, GL_UNSIGNED_BYTE, GL_FALSE, stride, base_pointer + sizeof(Vertex3D) + offsetof(Prog0Skin, bone));
+        glVertexAttribPointer(5, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, base_pointer + sizeof(Vertex3D) + offsetof(Prog0Skin, bone));
     }
     const uint64_t dr_t0 = ProfNow();
     g_sub_us[2] += dr_t0 - u_t0;
@@ -2747,6 +2953,13 @@ uint64_t ColorKey(const MeshConstants &mc, const Prog0Constants *p0, uint32_t fa
                                                   sizeof p0->object_color);
         h = HashBytes(h, p0->diffuse, sizeof p0->diffuse);
         h = HashBytes(h, &p0->flags, sizeof p0->flags);
+        if ((p0->flags & kProg0PointLights) != 0) {
+            h = HashBytes(h, p0->point_light, sizeof p0->point_light + sizeof p0->point_color);
+        } else if ((p0->flags & kProg0Real) != 0) {
+            h = HashBytes(h, p0->eye, sizeof p0->eye);
+            h = HashBytes(h, p0->specular, sizeof p0->specular);
+            h = HashBytes(h, &p0->specular_power, sizeof p0->specular_power);
+        }
         h = HashBytes(h, &face, sizeof face);
     }
     h = HashBytes(h, &textured, sizeof textured);
@@ -2766,6 +2979,48 @@ void ExecMesh(const Vertex3D *vertices, size_t vertex_count, const uint32_t *ind
         return;
     }
     const bool skinned = p0 != nullptr && (p0->flags & kProg0Skinned) != 0;
+    if (skinned && !g_debug_gpu_skin) {
+        // Skinned on the CPU, as mesh_prog0.vert's blend() does (O-8 included), then drawn as a plain mesh:
+        // the shader's bone palette collapsed every body to a point on the Vita and in Vita3K.
+        static Prog0Palette identity = [] {
+            Prog0Palette palette = {};
+            for (auto &bone : palette.bones)
+                for (int row = 0; row < 3; row++) bone[row][row] = 1.0f;
+            return palette;
+        }();
+        const Prog0Palette &pal = g_palette != nullptr && !g_debug_identity_bones ? *g_palette : identity;
+        static std::vector<Vertex3D> posed;
+        const size_t pairs = vertex_count / 2;
+        posed.resize(pairs);
+        for (size_t v = 0; v < pairs; v++) {
+            const Vertex3D &in = vertices[v * 2];
+            const auto     &skin = *reinterpret_cast<const Prog0Skin *>(&vertices[v * 2 + 1]);
+            float P[3] = {0, 0, 0}, N[3] = {0, 0, 0};
+            for (int i = 0; i < 4; i++) {
+                const float w = skin.weight[i];
+                if (w == 0.0f) continue;
+                const auto &r = pal.bones[std::min<uint32_t>(skin.bone[i], kProg0Bones - 1)];
+                for (int row = 0; row < 3; row++) {
+                    P[row] += w * (r[row][0] * in.position[0] + r[row][1] * in.position[1] + r[row][2] * in.position[2] + r[row][3]);
+                    const int zc = i == 3 ? 1 : 2; // retail reads column 1 for the z term of influence 3
+                    N[row] += w * (r[row][0] * in.normal[0] + r[row][1] * in.normal[1] + r[row][zc] * in.normal[2]);
+                }
+            }
+            Vertex3D &out = posed[v];
+            out = in;
+            for (int k = 0; k < 3; k++) {
+                out.position[k] = P[k];
+                out.normal[k] = N[k];
+            }
+        }
+        Prog0Constants plain = *p0;
+        plain.flags &= ~static_cast<uint32_t>(kProg0Skinned);
+        const ElementSource *elements = g_elements;
+        g_elements = nullptr;
+        ExecMesh(posed.data(), posed.size(), indices, first, count, mc, &plain, binding, state, nullptr);
+        g_elements = elements;
+        return;
+    }
     if (skinned && !MeshProgramReady(true)) {
         S().skinned_skipped++;
         return;
@@ -3016,7 +3271,9 @@ void ExecClear(bool clear_color, const uint8_t color[4], bool clear_depth, float
     GLbitfield bits = 0;
     if (clear_color && color != nullptr) {
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        glClearColor(color[0] / 255.0f, color[1] / 255.0f, color[2] / 255.0f, 1.0f);
+        // The game's alpha, kept in GS units as textures keep it (0x80 opaque): the outline target is
+        // cleared clear, and a forced 1.0 stamped it over each character as a box.
+        glClearColor(color[0] / 255.0f, color[1] / 255.0f, color[2] / 255.0f, color[3] / 255.0f);
         bits |= GL_COLOR_BUFFER_BIT;
     }
     if (clear_depth) {
@@ -3222,6 +3479,15 @@ void DescribeCommand(const Command &c, int index) {
 }
 
 int g_canonical_renders = 0;
+// DC_VITA_DUMP_SEC=N: every command of the first picture drawn N seconds after start into the log, one line
+// each, with what became of it.
+static long long DumpAfterUs() { static const long long us = [] { const char *v = std::getenv("DC_VITA_DUMP_SEC"); return v ? std::atoll(v) * 1000000LL : -1LL; }(); return us; }
+static int g_dump_tick = -1; // the picture being dumped, once chosen
+static bool DumpThisPicture() {
+    if (DumpAfterUs() < 0) return false;
+    if (g_dump_tick < 0 && static_cast<long long>(sceKernelGetProcessTimeWide()) >= DumpAfterUs()) g_dump_tick = g_canonical_renders;
+    return g_dump_tick >= 0 && g_canonical_renders == g_dump_tick;
+}
 
 // Side work that doesn't depend on the main image this frame (texture animation copies, the
 // compass's own image) runs before the main image's draws, so the main image isn't split into more
@@ -3429,6 +3695,132 @@ std::vector<uint8_t> PlanSnapshots(const Commands &commands) {
     return skip;
 }
 
+void DumpCommand(size_t i, const Command &c, uint64_t drawn, uint64_t skip_tex, uint64_t skip_skin, uint64_t skip_tgt) {
+    static const char *const kKinds[] = {"draw2d", "clear", "blit", "snapshot", "meshupdate", "mesh"};
+    const int kind = static_cast<int>(c.kind);
+    const DrawState &st = c.state;
+    if (c.kind == Command::Kind::Mesh) {
+        const bool found = c.mesh == kNullMesh || S().meshes.contains(c.mesh);
+        const uint32_t f = c.p0 ? c.p0->flags : 0;
+        const float *m = c.mc->mvp;
+        std::fprintf(stderr, "dump: %zu mesh tgt %u mesh %llu%s count %u verts %zu p0 %s flags 0x%x face 0x%x pal %d tex %u "
+                     "depth %d/%d blend %d(%d%d%d%d fix %d) atest %d/%d/%u cull %d cmask 0x%x sten %d mcflags 0x%x mvp_t %.1f %.1f %.1f %.1f "
+                     "diff %.0f %.0f %.0f %.0f amb %.0f -> drawn %llu skiptex %llu skipskin %llu skiptgt %llu\n",
+                     i, static_cast<unsigned>(c.target), static_cast<unsigned long long>(c.mesh), found ? "" : " (UNKNOWN)",
+                     c.count, c.mesh_vertices.size(), c.p0 ? "yes" : "no", f, st.prog0_face, c.palette ? 1 : 0,
+                     static_cast<unsigned>(c.binding.texture), static_cast<int>(st.depth_test), st.depth_write ? 1 : 0,
+                     st.blend ? 1 : 0, st.alpha.a, st.alpha.b, st.alpha.c, st.alpha.d, st.alpha.fix, st.alpha_test ? 1 : 0,
+                     static_cast<int>(st.alpha_func), st.alpha_ref,
+                     static_cast<int>(st.cull), st.color_write_mask, st.stencil_test ? 1 : 0, c.mc->flags, m[12], m[13],
+                     m[14], m[15], c.p0 ? c.p0->diffuse[0] : c.mc->diffuse[0], c.p0 ? c.p0->diffuse[1] : c.mc->diffuse[1],
+                     c.p0 ? c.p0->diffuse[2] : c.mc->diffuse[2], c.p0 ? c.p0->diffuse[3] : c.mc->diffuse[3],
+                     c.p0 ? c.p0->ambient[0] : c.mc->ambient[0], static_cast<unsigned long long>(drawn),
+                     static_cast<unsigned long long>(skip_tex), static_cast<unsigned long long>(skip_skin),
+                     static_cast<unsigned long long>(skip_tgt));
+        if (c.palette) {
+            static int palettes_logged = 0;
+            if (palettes_logged++ < 3) {
+                for (int bone = 0; bone < static_cast<int>(kProg0Bones); bone++) {
+                    const auto &r = c.palette->bones[bone];
+                    std::fprintf(stderr, "dump:   b%02d diag %.2f %.2f %.2f t %.2f %.2f %.2f\n", bone, r[0][0], r[1][1], r[2][2],
+                                 r[0][3], r[1][3], r[2][3]);
+                }
+                if (c.mesh != kNullMesh) {
+                    auto found = S().meshes.find(c.mesh);
+                    if (found != S().meshes.end()) {
+                        unsigned hist[256] = {};
+                        for (size_t v = 1; v < found->second.vertices.size(); v += 2) {
+                            const auto *skin = reinterpret_cast<const Prog0Skin *>(&found->second.vertices[v]);
+                            for (int k = 0; k < 4; k++) if (skin->weight[k] != 0.0f) hist[skin->bone[k]]++;
+                        }
+                        std::fprintf(stderr, "dump:   bones used:");
+                        for (int k = 0; k < 256; k++) if (hist[k]) std::fprintf(stderr, " %d(%u)", k, hist[k]);
+                        std::fprintf(stderr, "\n");
+                    }
+                }
+                for (int bone = 0; bone < 0; bone++) {
+                    const auto &r = c.palette->bones[bone];
+                    std::fprintf(stderr, "dump:   bone %d: [%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f]\n",
+                                 bone, r[0][0], r[0][1], r[0][2], r[0][3], r[1][0], r[1][1], r[1][2], r[1][3], r[2][0],
+                                 r[2][1], r[2][2], r[2][3]);
+                }
+                if (c.mesh != kNullMesh) {
+                    auto found = S().meshes.find(c.mesh);
+                    if (found != S().meshes.end() && found->second.vertices.size() >= 4) {
+                        for (int v = 0; v < 2; v++) {
+                            const Vertex3D &vx = found->second.vertices[v * 2];
+                            const auto *skin = reinterpret_cast<const Prog0Skin *>(&found->second.vertices[v * 2 + 1]);
+                            std::fprintf(stderr, "dump:   vertex %d pos %.2f %.2f %.2f weights %.2f %.2f %.2f %.2f bones %u %u %u %u\n",
+                                         v, vx.position[0], vx.position[1], vx.position[2], skin->weight[0], skin->weight[1],
+                                         skin->weight[2], skin->weight[3], skin->bone[0], skin->bone[1], skin->bone[2],
+                                         skin->bone[3]);
+                        }
+                    }
+                }
+            }
+        }
+    } else if (c.kind == Command::Kind::Draw) {
+        std::fprintf(stderr, "dump: %zu draw2d tgt %u verts %zu tex %u depth %d/%d blend %d(%d%d%d%d fix %d) cmask 0x%x sten %d\n", i,
+                     static_cast<unsigned>(c.target), c.vertices.size(), static_cast<unsigned>(c.binding.texture),
+                     static_cast<int>(st.depth_test), st.depth_write ? 1 : 0, st.blend ? 1 : 0, st.alpha.a, st.alpha.b,
+                     st.alpha.c, st.alpha.d, st.alpha.fix, st.color_write_mask,
+                     st.stencil_test ? 1 : 0);
+    } else {
+        std::fprintf(stderr, "dump: %zu %s tgt %u src %u dst %u clear c%d d%d depth %.3f\n", i,
+                     kind >= 0 && kind < 6 ? kKinds[kind] : "?", static_cast<unsigned>(c.target), static_cast<unsigned>(c.src),
+                     static_cast<unsigned>(c.dst), c.clear_color ? 1 : 0, c.clear_depth ? 1 : 0, c.depth);
+    }
+}
+
+// The game's stencil shadows (mg_shadow.cpp): volumes that only count in the stencil, then the dark layer
+// drawn where the count says shadow. Left out while shadows are off (L + R + Left), as sycorange's port
+// does for Dark Cloud: they cost the most of anything, and their z-fail volumes go wrong on vitaGL.
+// DC_VITA_SKIP="a-b,c-d": commands a..b and c..d of every picture left out (testing which ones darken it).
+bool RangeSkips(size_t i) {
+    static const std::vector<std::pair<size_t, size_t>> ranges = [] {
+        std::vector<std::pair<size_t, size_t>> out;
+        const char *v = std::getenv("DC_VITA_SKIP");
+        while (v != nullptr && *v != 0) {
+            char *end = nullptr;
+            size_t a = std::strtoul(v, &end, 10), b = a;
+            if (end == v) break;
+            if (*end == '-') { v = end + 1; b = std::strtoul(v, &end, 10); }
+            out.push_back({a, b});
+            v = *end == ',' ? end + 1 : end;
+        }
+        if (!out.empty()) std::fprintf(stderr, "gfx: test: skipping %zu command ranges in every picture\n", out.size());
+        return out;
+    }();
+    for (const auto &[a, b] : ranges) if (i >= a && i <= b) return true;
+    return false;
+}
+
+// DC_VITA_SHOT_AT="a,b,c": in the picture DC_VITA_DUMP_SEC picks, the main image saved after commands a, b
+// and c as ux0:data/chronicletwo/shot_cmd_<n>.tga (seeing which command changes it).
+bool ShotAfter(size_t i) {
+    static const std::vector<size_t> at = [] {
+        std::vector<size_t> out;
+        const char *v = std::getenv("DC_VITA_SHOT_AT");
+        while (v != nullptr && *v != 0) {
+            char *end = nullptr;
+            const size_t n = std::strtoul(v, &end, 10);
+            if (end == v) break;
+            out.push_back(n);
+            v = *end == ',' ? end + 1 : end;
+        }
+        return out;
+    }();
+    return std::find(at.begin(), at.end(), i) != at.end();
+}
+
+bool ShadowSkips(const Command &c) {
+    if (g_shadows_on) return false;
+    if (c.kind == Command::Kind::Mesh)
+        return c.state.stencil_test && c.state.color_write_mask == 0 && c.mc && (c.mc->flags & kMeshShadow) != 0;
+    if (c.kind == Command::Kind::Draw) return c.state.stencil_test;
+    return false;
+}
+
 void Run(const Commands &commands, bool draws_on_main_only) {
     TextureHandle saved;
     if (g_experiment != 0) {
@@ -3450,7 +3842,7 @@ void Run(const Commands &commands, bool draws_on_main_only) {
     if (hoisting) {
         hoist = PlanHoist(commands);
         for (size_t i = 0; i < commands.size(); i++) {
-            if (hoist[i] && !(g_experiment != 0 && ExperimentSkips(commands[i]))) { GlLock lock(g_gl_mutex); RunOne(commands[i]); g_hoisted++; }
+            if (hoist[i] && !RangeSkips(i) && !ShadowSkips(commands[i]) && !(g_experiment != 0 && ExperimentSkips(commands[i]))) { GlLock lock(g_gl_mutex); RunOne(commands[i]); g_hoisted++; }
         }
         GlLock lock(g_gl_mutex);
         Flush2D();
@@ -3477,13 +3869,55 @@ void Run(const Commands &commands, bool draws_on_main_only) {
         if (draws_on_main_only && (c.kind != Command::Kind::Draw && c.kind != Command::Kind::Clear)) continue;
         if (draws_on_main_only && c.target != kMainTarget) continue;
         if (g_experiment != 0 && ExperimentSkips(c)) continue;
+        if (ShadowSkips(c) || (!draws_on_main_only && RangeSkips(i))) continue;
         if (skip_main_reads && (c.kind == Command::Kind::Snapshot ||
                                 (c.kind == Command::Kind::Blit && (c.src == kMainTarget || c.src == kPreviousFrame)))) continue;
         GlLock lock(g_gl_mutex);
         g_snap_skip_next = !snap_skip.empty() && snap_skip[i] != 0;
+        const bool dumping = !draws_on_main_only && DumpThisPicture();
+        const uint64_t drawn0 = S().prog0_draws + S().mesh_draws, skip_tex0 = S().skipped_texture,
+                       skip_skin0 = S().skinned_skipped, skip_tgt0 = S().skipped_target;
         RunOne(c);
         g_snap_skip_next = false;
+        if (dumping && ShotAfter(i)) {
+            Flush2D();
+            // The GPU draws a scene only when it ends: keep the main depth across the break, end the scene
+            // by leaving the target, wait for the GPU, then read.
+            const TextureHandle was = S().target;
+            S().target = kMainTarget;
+            KeepDepthNow();
+            S().target = was;
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            S().bound_fbo = 0;
+            glFinish();
+            char name[32];
+            std::snprintf(name, sizeof name, "shot_cmd_%zu", i);
+            // Read twice: under Vita3K the first read of a picture comes back empty.
+            DumpTarget(Resolve(kMainTarget), name);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            S().bound_fbo = 0;
+            glFinish();
+            DumpTarget(Resolve(kMainTarget), name);
+            if (c.target != kMainTarget && Resolve(c.target) != nullptr) {
+                // A command into another target: that target too (ended the same way).
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                S().bound_fbo = 0;
+                glFinish();
+                std::snprintf(name, sizeof name, "shot_cmd_%zu_t%u", i, static_cast<unsigned>(c.target));
+                DumpTarget(Resolve(c.target), name);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                S().bound_fbo = 0;
+                glFinish();
+                DumpTarget(Resolve(c.target), name);
+            }
+            BindCurrentTarget();
+        }
+        if (dumping) DumpCommand(i, c, S().prog0_draws + S().mesh_draws - drawn0, S().skipped_texture - skip_tex0,
+                                 S().skinned_skipped - skip_skin0, S().skipped_target - skip_tgt0);
     }
+    if (!draws_on_main_only && DumpThisPicture())
+        std::fprintf(stderr, "dump: end of picture %d (%zu commands, %zu hoisted earlier)\n", g_dump_tick, commands.size(),
+                     static_cast<size_t>(std::count(hoist.begin(), hoist.end(), 1)));
     GlLock lock(g_gl_mutex);
     g_snap_tracking = false;
     g_snap_fresh.clear();
