@@ -1062,6 +1062,13 @@ void MenuMainDraw() {
 }
 
 int NextMenuInit(int menu, mgCMemory *memory, int *args) {
+    std::fprintf(stderr, "menu: next screen %d with %d quadwords\n", menu, memory != nullptr ? memory->stGetRest() : -1);
+    if (memory == nullptr || memory->stGetRest() <= 0) {
+        // No memory for the screen (its pool was never set up): stay on the menu rather than build the
+        // screen in nothing, which crashed the Vita opening the options.
+        MenuCommonInfo->next_mode = -1;
+        return 0;
+    }
     int   open_type = {};
     int   opened = {};
     int   dng_no = {};
@@ -1666,6 +1673,9 @@ void CMenuInter::InitEnd() {
         MenuMainStack.Align64();
         int remain = MenuMainStack.stGetRest();
         MenuMainStack_Next.stShareBuffer(MenuMainStack, std::span(MenuMainStack.stGetTop(), static_cast<std::size_t>(remain)));
+        std::fprintf(stderr, "menu: base data %zu bytes, %d quadwords left for the next screen\n", base_data.Size(), remain);
+    } else {
+        std::fprintf(stderr, "menu: base data (background read 0) missing: the next screen has no memory\n");
     }
 
     MenuCommonInfo->cursor = 0;

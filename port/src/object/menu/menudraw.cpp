@@ -3171,7 +3171,7 @@ static void DrawItemIconEffect2(mgCDrawPrim *prim, mgCTexture *tex, MENUFORMPART
                     corners[k][1] = center_y + dx * sin_angle + dy * cos_angle;
                     n = k * 2;
                     prim->TextureCrd(uv[n], uv[n + 1]);
-                    prim->Vertex(static_cast<int>(corners[0][n]), static_cast<int>(corners[0][n + 1]), 0);
+                    prim->Vertex(static_cast<int>(corners[k][0]), static_cast<int>(corners[k][1]), 0);
                 }
 
                 prim->Flush();

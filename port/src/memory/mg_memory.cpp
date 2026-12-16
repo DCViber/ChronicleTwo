@@ -1263,6 +1263,12 @@ u_long128 *AllocQuadwords(mgCMemory &memory, int size, Contents contents = Conte
     CT_PROFILE_ZONE("Allocate native packet quadwords");
     if (memory.lock != 0 || size <= 0 || memory.stack == nullptr || memory.stack_size <= 0 ||
         memory.stack_used < 0 || memory.stack_used > memory.stack_size || !dc2::memory::ArenaStorageLive(memory)) {
+        static int refused = 0;
+        if (refused++ < 20) {
+            std::fprintf(stderr, "memory: %.16s refused %d quadwords (lock %d, stack %p, size %d, used %d, live %d)\n",
+                         memory.name, size, static_cast<int>(memory.lock), static_cast<void *>(memory.stack),
+                         memory.stack_size, memory.stack_used, dc2::memory::ArenaStorageLive(memory) ? 1 : 0);
+        }
         return nullptr;
     }
 

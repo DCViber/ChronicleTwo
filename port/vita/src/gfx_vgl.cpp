@@ -70,6 +70,15 @@ template <int N> static bool DebugFlagOnce(const char *name) { static const bool
 #define g_debug_identity_bones DebugFlagOnce<3>("DC_VITA_IDENTITY_BONES")
 // DC_VITA_GPU_SKIN: skin in the vertex shader (collapses bodies to a point for now) instead of on the CPU.
 #define g_debug_gpu_skin DebugFlagOnce<4>("DC_VITA_GPU_SKIN")
+// DC_VITA_NO_FOG: no fog on the prog0 (Vu_prog0) meshes.
+#define g_debug_no_prog0_fog DebugFlagOnce<5>("DC_VITA_NO_FOG")
+// DC_VITA_ALWAYS_KEEP_DEPTH: every target stores and loads its depth at every scene (testing whether
+// depth is lost when the GPU's parameter buffer fills and it renders a scene in parts).
+#define g_debug_always_keep_depth DebugFlagOnce<6>("DC_VITA_ALWAYS_KEEP_DEPTH")
+static void SetStoreLoad(GLuint fbo, GLboolean store, GLboolean load) {
+    if (g_debug_always_keep_depth) store = load = GL_TRUE;
+    vglSetFramebufferStoreLoadMode(fbo, store, load);
+}
 static GLenum g_front_face = GL_CW;
 // Shadow volumes push their depth back by this many units, so a volume's end lying on the ground
 // fails the depth test against it; L + R + Left cycles it (testing).
@@ -1031,7 +1040,7 @@ void PresentImage(VglTexture *image) {
             for (TextureHandle h : S().canonical) {
                 VglTexture *t = Resolve(h);
                 if (t != nullptr && t->fbo != 0) {
-                    vglSetFramebufferStoreLoadMode(t->fbo, GL_FALSE, GL_FALSE);
+                    SetStoreLoad(t->fbo, GL_FALSE, GL_FALSE);
                     t->keeps_depth = t->loads_depth = false;
                 }
             }
@@ -1100,7 +1109,7 @@ void CreateTargetGl(VglTexture &texture) {
                 texture.depth = spare.depth;
                 texture.attached_depth = spare.attached_depth;
                 g_spare_targets.erase(g_spare_targets.begin() + static_cast<long>(i));
-                vglSetFramebufferStoreLoadMode(texture.fbo, GL_FALSE, GL_FALSE);
+                SetStoreLoad(texture.fbo, GL_FALSE, GL_FALSE);
                 texture.keeps_depth = false;
                 texture.loads_depth = false;
                 S().bound_fbo = ~0u;
@@ -1162,7 +1171,7 @@ void CreateTargetGl(VglTexture &texture) {
     // scene, i.e. at every switch to another target. The game switches targets mid-frame (effects,
     // copies) and then goes on drawing the room with the depth it had: keep it across scenes.
     // Only targets that are drawn with depth pay for that (KeepDepth); the others skip the memory traffic.
-    vglSetFramebufferStoreLoadMode(texture.fbo, GL_FALSE, GL_FALSE);
+    SetStoreLoad(texture.fbo, GL_FALSE, GL_FALSE);
     texture.keeps_depth = false;
     texture.loads_depth = false;
     if (share && !texture.info.frame_target) {
@@ -1170,7 +1179,7 @@ void CreateTargetGl(VglTexture &texture) {
         // testing against what the main image stored: load it at each scene from the start. Waiting for
         // this target's own first store (KeepDepthNow) tested every character against an empty depth
         // and drew none of them.
-        vglSetFramebufferStoreLoadMode(texture.fbo, GL_TRUE, GL_TRUE);
+        SetStoreLoad(texture.fbo, GL_TRUE, GL_TRUE);
         texture.keeps_depth = true;
         texture.loads_depth = true;
     }
@@ -1213,7 +1222,7 @@ bool BindTarget(VglTexture *texture) {
     }
     if (texture->keeps_depth && !texture->loads_depth) {
         // Its depth has been stored since its last scene: from now on each scene starts from it.
-        vglSetFramebufferStoreLoadMode(texture->fbo, GL_TRUE, GL_TRUE);
+        SetStoreLoad(texture->fbo, GL_TRUE, GL_TRUE);
         texture->loads_depth = true;
     }
     if (g_gpuprof_left > 0) GpuProfMark(TargetLabel(texture));
@@ -1238,7 +1247,7 @@ void KeepDepthNow() {
     // Store from this scene on; loading waits until a store has happened (BindTarget), as the memory
     // holds nothing yet.
     texture->keeps_depth = true;
-    vglSetFramebufferStoreLoadMode(texture->fbo, GL_TRUE, GL_FALSE);
+    SetStoreLoad(texture->fbo, GL_TRUE, GL_FALSE);
 }
 void KeepDepth(const DrawState &state) {
     if (state.depth_test == DepthTest::Always && !state.depth_write) return;
@@ -1587,6 +1596,15 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
     // The per-frame scratch pool for vertex data and uploads: 24 MB rather than vitaGL's 32 (a frame
     // that needs more takes a temporary block).
     vglSetCircularPoolSize(24 * 1024 * 1024);
+    // The GPU gathers a scene's geometry in the parameter buffer (sceGxm's default 16 MB, taken from
+    // video memory); when it fills, the scene is rendered in parts. The game sends ~700 draws a frame.
+    // DC_VITA_PARAM_MB sets it (testing); default 32.
+    {
+        int param_mb = 32;
+        if (const char *v = std::getenv("DC_VITA_PARAM_MB")) param_mb = std::atoi(v);
+        if (param_mb >= 4 && param_mb <= 128) vglSetParamBufferSize(static_cast<uint32_t>(param_mb) * 1024u * 1024u);
+        std::fprintf(stderr, "gfx: parameter buffer %d MB, always keep depth %d\n", param_mb, g_debug_always_keep_depth ? 1 : 0);
+    }
     // 8 MB of the legacy vertex pool for client-side arrays; textures over 1 MB go to CDRAM.
     // vglInitExtended returns whether it fell back to a smaller resolution, not whether it worked.
     // 12 MB of user memory stays outside vitaGL: the GPU driver takes the memory for each new render
@@ -2587,7 +2605,7 @@ void main(float3 position, float3 normal, float2 texcoord, float4 color,
         float w = gl_Position.w;
         float f = fogp.y == 0.0 ? min(max(fogp.x, fogp.z), fogp.w)
                                 : (w <= 0.0 ? 0.0 : min(max(fogp.x + fogp.y / w, fogp.z), fogp.w));
-        vfog = f / 255.0;
+        vfog = floor(max(f, 0.0)) / 255.0;
     }
     float4 p1 = float4(position, 1.0);
     // kMeshClip0/1: kept where dot(plane, (p, 1)) >= 0, as gl_ClipDistance in mesh.vert.
@@ -2745,9 +2763,16 @@ void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float
     } else if (p0 == nullptr && (mc.flags & kMeshScreenUv) != 0) {
         params2[1] = 2.0f;
     }
-    if (p0 == nullptr && state.fog && (mc.flags & kMeshFog) != 0) {
+    if (state.fog && ((p0 != nullptr && !g_debug_no_prog0_fog) || (p0 == nullptr && (mc.flags & kMeshFog) != 0))) {
         params2[2] = 1.0f;
-        glUniform4fv(p.fogp, 1, mc.fog);
+        if (p0 != nullptr) {
+            // Vu_prog0's fog (mesh_prog0.vert): F = clamp(offset + scale / w, far value, near value). The
+            // dungeons are drawn almost wholly through prog0, so without this they had no distance fog.
+            const float prog0_fog[4] = {p0->fog[0], p0->fog[3], p0->fog[2], p0->fog[1]};
+            glUniform4fv(p.fogp, 1, prog0_fog);
+        } else {
+            glUniform4fv(p.fogp, 1, mc.fog);
+        }
         float color[4] = {state.fog_color[0] / 255.0f, state.fog_color[1] / 255.0f, state.fog_color[2] / 255.0f, 1};
         glUniform4fv(p.fogcol, 1, color);
     }
@@ -3553,7 +3578,7 @@ bool NeedsMainDepth(const Command &c) {
 void LetGoOfMainDepth() {
     VglTexture *main = Resolve(kMainTarget);
     if (main == nullptr || main->fbo == 0 || !main->keeps_depth) return;
-    vglSetFramebufferStoreLoadMode(main->fbo, GL_FALSE, GL_FALSE);
+    SetStoreLoad(main->fbo, GL_FALSE, GL_FALSE);
     main->keeps_depth = main->loads_depth = false;
     g_depth_dropped++;
 }

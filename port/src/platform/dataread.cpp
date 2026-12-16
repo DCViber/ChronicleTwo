@@ -131,6 +131,7 @@ DataReadPathNameExt DivPathNameExt(std::string_view path) {
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <new>
 #include <vector>
 
 #include "assets/data_registry.hpp"
@@ -151,6 +152,20 @@ DataReadPathNameExt DivPathNameExt(std::string_view path) {
 
 namespace dc2::io {
 /**
+ * Hands out 16-byte aligned blocks, as the PS2's quadword data needs. std::vector's default allocator gives
+ * only malloc's alignment: 16 on 64-bit PCs, but 8 on the Vita, where half of all background reads failed the
+ * alignment check and were silently dropped (the menu's base data among them).
+ */
+template <typename T> struct QuadAligned {
+    using value_type = T;
+    QuadAligned() = default;
+    template <typename U> QuadAligned(const QuadAligned<U> &) noexcept {}
+    T   *allocate(std::size_t n) { return static_cast<T *>(::operator new(n * sizeof(T), std::align_val_t{16})); }
+    void deallocate(T *p, std::size_t) noexcept { ::operator delete(p, std::align_val_t{16}); }
+    template <typename U> bool operator==(const QuadAligned<U> &) const noexcept { return true; }
+};
+
+/**
  *
  * Keeps loaded file bytes and their registrations alive independently of queue membership.
  *
@@ -162,7 +177,7 @@ struct FileReadState {
     FileReadState(FileReadState &&) = delete;
     FileReadState              &operator=(FileReadState &&) = delete;
     std::string                 source;               /**< Copied native source identity independent of pointer registries. */
-    std::vector<u8>             storage;              /**< Sector-padded owned file bytes. */
+    std::vector<u8, QuadAligned<u8>> storage;         /**< Sector-padded owned file bytes, 16-byte aligned. */
     std::string                 name;                 /**< Exact full queued filename. */
     int                         size = 0;             /**< Initialized transformed file length. */
     bool                        issued = false;       /**< Whether completion polling issued this read. */
@@ -996,10 +1011,12 @@ std::shared_ptr<dc2::io::FileReadState> ReadOwnedFile(std::string_view name, Own
             InitCDFile();
         }
         const auto *file = Lookup(IndexKey(path));
-        if (file == nullptr || !vfs::Read(file->file, read->storage, std::numeric_limits<int>::max()) ||
-            read->storage.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        std::vector<u8> bytes;
+        if (file == nullptr || !vfs::Read(file->file, bytes, std::numeric_limits<int>::max()) ||
+            bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
             return {};
         }
+        read->storage.assign(bytes.begin(), bytes.end());
         actual = static_cast<int>(read->storage.size());
         read->source = file->Relative();
         read->storage.resize(std::max<std::size_t>(DATAREAD_SECTOR_SIZE, PaddedSize(read->storage.size())));
