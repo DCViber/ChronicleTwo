@@ -63,9 +63,28 @@ static bool DebugFlag(const char *name) { const char *v = std::getenv(name); ret
 template <int N> static bool DebugFlagOnce(const char *name) { static const bool on = DebugFlag(name); return on; }
 // Read at first use: args.txt's --env settings are applied after static initialisation.
 #define g_debug_flat DebugFlagOnce<0>("DC_VITA_FLAT")
-#define g_debug_no_2d DebugFlagOnce<1>("DC_VITA_NO_2D")
+// Glitch hunt (L + R + Triangle cycles): each mode turns one suspect off while the game runs.
+enum HuntMode { kHuntOff, kHuntNoTileClip, kHuntNoScissor, kHuntKeepDepth, kHuntNoCull, kHuntNo2d, kHuntFinish, kHuntOldDepth, kHuntCount };
+static const char *const kHuntNames[kHuntCount] = {"HUNT: OFF", "HUNT 1: NO TILE CLIP", "HUNT 2: NO SCISSOR",
+                                                   "HUNT 3: KEEP ALL DEPTH", "HUNT 4: NO CULLING",
+                                                   "HUNT 5: NO 2D OR EFFECTS", "HUNT 6: WAIT FOR GPU AT TARGETS", "HUNT 7: OLD DEPTH RANGE"};
+static int g_hunt = kHuntOff;
+extern "C" int vgl_no_tile_clip;
+// The Vita's GPU clips at clip z < 0 (as Direct3D), not at z < -w (as OpenGL): GL's usual -1..1 depth
+// threw away everything in the near half (Max, the near floor, walls cut through the middle), while
+// Vita3K showed it. So positions are given as z/w in 0..1 and glDepthRange(-1, 1) maps that straight to
+// the window depth, which stays what it was. Clears go through the same mapping (ClearDepthWindow).
+static bool DepthZeroToOne() { return g_hunt != kHuntOldDepth; }
+static void ApplyDepthRange() { if (DepthZeroToOne()) glDepthRange(-1.0, 1.0); else glDepthRange(0.0, 1.0); }
+static void OrthoZ(double l, double r, double b, double t) {
+    if (DepthZeroToOne()) glOrtho(l, r, b, t, 1, -1); // z_ndc = z
+    else glOrtho(l, r, b, t, 0, -1);                  // z_ndc = 2z - 1
+}
+// vitaGL clears by drawing at z_ndc = 2 * value - 1 through the depth range.
+static void ClearDepthWindow(double window) { glClearDepth(DepthZeroToOne() ? (window + 1.0) / 2.0 : window); }
+#define g_debug_no_2d (DebugFlagOnce<1>("DC_VITA_NO_2D") || g_hunt == kHuntNo2d)
 // DC_VITA_NO_CULL: no face culling at all (testing whether faces are culled the wrong way round).
-#define g_debug_no_cull DebugFlagOnce<2>("DC_VITA_NO_CULL")
+#define g_debug_no_cull (DebugFlagOnce<2>("DC_VITA_NO_CULL") || g_hunt == kHuntNoCull)
 // DC_VITA_IDENTITY_BONES: skinned meshes drawn with identity bones (their rest pose).
 #define g_debug_identity_bones DebugFlagOnce<3>("DC_VITA_IDENTITY_BONES")
 // DC_VITA_GPU_SKIN: skin in the vertex shader (collapses bodies to a point for now) instead of on the CPU.
@@ -74,7 +93,7 @@ template <int N> static bool DebugFlagOnce(const char *name) { static const bool
 #define g_debug_no_prog0_fog DebugFlagOnce<5>("DC_VITA_NO_FOG")
 // DC_VITA_ALWAYS_KEEP_DEPTH: every target stores and loads its depth at every scene (testing whether
 // depth is lost when the GPU's parameter buffer fills and it renders a scene in parts).
-#define g_debug_always_keep_depth DebugFlagOnce<6>("DC_VITA_ALWAYS_KEEP_DEPTH")
+#define g_debug_always_keep_depth (DebugFlagOnce<6>("DC_VITA_ALWAYS_KEEP_DEPTH") || g_hunt == kHuntKeepDepth)
 static void SetStoreLoad(GLuint fbo, GLboolean store, GLboolean load) {
     if (g_debug_always_keep_depth) store = load = GL_TRUE;
     vglSetFramebufferStoreLoadMode(fbo, store, load);
@@ -518,6 +537,7 @@ struct VglTexture {
     GLuint                fbo = 0;      // render targets: the framebuffer drawing into gl
     GLuint                depth = 0;    // and its depth-stencil renderbuffer
     GLuint                attached_depth = 0; // the depth attached now: its own, or the main image's
+    bool                  shared_depth = false; // attached_depth is the main image's
     bool                  keeps_depth = false; // depth stored across scenes (only targets drawn with depth)
     bool                  loads_depth = false; // and loaded again: from the first scene after it was stored
     bool                  wide = false; // an image of the frame: the logical frame centred in a wider picture
@@ -739,7 +759,7 @@ void StartTickImage() {
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_TRUE);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClearDepth(1.0);
+    ClearDepthWindow(1.0);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 }
 
@@ -1094,13 +1114,22 @@ VglTexture *Resolve(TextureHandle handle) {
     return found == S().textures.end() ? nullptr : &found->second;
 }
 
+// Whether a target draws with the main image's depth. Besides those asked to share it, a screen-sized
+// target the game draws into as a GS frame does: on the PS2 such a frame keeps the main ZBUF, and the
+// characters, chests and monsters drawn into one (then stamped onto the picture with their outline)
+// must be hidden by the walls in front of them. With a depth of its own each was tested against what
+// earlier draws left there: patchy characters, chests seen through walls.
+bool WantsMainDepth(const VglTexture &texture, GLsizei w, GLsizei h) {
+    if (S().main_depth == 0 || static_cast<uint32_t>(w) != S().main_w || static_cast<uint32_t>(h) != S().main_h) return false;
+    return texture.info.shares_main_depth || (!texture.info.frame_target && !DebugFlagOnce<7>("DC_VITA_OWN_SCRATCH_DEPTH"));
+}
+
 // Makes the GL texture and framebuffer of a render target.
 
 void CreateTargetGl(VglTexture &texture) {
     const GLsizei w = std::max(1u, texture.info.pixel_width), h = std::max(1u, texture.info.pixel_height);
     {
-        const bool want_shared = texture.info.shares_main_depth && S().main_depth != 0 &&
-                                 static_cast<uint32_t>(w) == S().main_w && static_cast<uint32_t>(h) == S().main_h;
+        const bool want_shared = WantsMainDepth(texture, w, h);
         for (size_t i = 0; i < g_spare_targets.size(); i++) {
             const SpareTarget &spare = g_spare_targets[i];
             if (spare.w == w && spare.h == h && spare.shared_depth == want_shared) {
@@ -1109,9 +1138,12 @@ void CreateTargetGl(VglTexture &texture) {
                 texture.depth = spare.depth;
                 texture.attached_depth = spare.attached_depth;
                 g_spare_targets.erase(g_spare_targets.begin() + static_cast<long>(i));
-                SetStoreLoad(texture.fbo, GL_FALSE, GL_FALSE);
-                texture.keeps_depth = false;
-                texture.loads_depth = false;
+                texture.shared_depth = want_shared;
+                // As a new one (CreateTargetGl below): sharing the scene's depth means loading it at each scene.
+                const bool load = want_shared && !texture.info.frame_target;
+                SetStoreLoad(texture.fbo, load ? GL_TRUE : GL_FALSE, load ? GL_TRUE : GL_FALSE);
+                texture.keeps_depth = load;
+                texture.loads_depth = load;
                 S().bound_fbo = ~0u;
                 glBindFramebuffer(GL_FRAMEBUFFER, texture.fbo);
                 glViewport(0, 0, w, h);
@@ -1121,7 +1153,7 @@ void CreateTargetGl(VglTexture &texture) {
                 glClear(GL_COLOR_BUFFER_BIT); // the shared main depth is left alone
                 if (!want_shared) {
                     glDepthMask(GL_TRUE);
-                    glClearDepth(1.0);
+                    ClearDepthWindow(1.0);
                     glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
                 }
                 return;
@@ -1158,14 +1190,14 @@ void CreateTargetGl(VglTexture &texture) {
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture.gl, 0);
     // The main images share one depth, and so do targets that share the main depth (the depth of
     // field's "beyond" image tests against the scene's depth); attached once, as re-attaching leaks.
-    const bool share = texture.info.shares_main_depth && S().main_depth != 0 &&
-                       static_cast<uint32_t>(w) == S().main_w && static_cast<uint32_t>(h) == S().main_h;
+    const bool share = WantsMainDepth(texture, w, h);
     if (!share) {
         glGenRenderbuffers(1, &texture.depth);
         glBindRenderbuffer(GL_RENDERBUFFER, texture.depth);
         glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
     }
     texture.attached_depth = share ? S().main_depth : texture.depth;
+    texture.shared_depth = share;
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, texture.attached_depth);
     // The Vita's GPU renders in tiles and by default drops a framebuffer's depth at the end of each
     // scene, i.e. at every switch to another target. The game switches targets mid-frame (effects,
@@ -1186,8 +1218,12 @@ void CreateTargetGl(VglTexture &texture) {
     GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     static int logged = 0;
     if (logged++ < 200) {
-        std::fprintf(stderr, "gfx: render target %dx%d (logical %ux%u): fbo %u status %#x, vram free %.1f MB, %u spares\n",
-                     w, h, texture.info.width, texture.info.height, texture.fbo, status,
+        unsigned handle_no = 0;
+        for (const auto &entry : S().textures)
+            if (&entry.second == &texture) handle_no = static_cast<unsigned>(entry.first);
+        std::fprintf(stderr, "gfx: render target %u %dx%d (logical %ux%u): fbo %u status %#x, depth %s (main %ux%u), frame %d, vram free %.1f MB, %u spares\n",
+                     handle_no, w, h, texture.info.width, texture.info.height, texture.fbo, status, share ? "main's" : "own",
+                     S().main_w, S().main_h, texture.info.frame_target ? 1 : 0,
                      vglMemFree(VGL_MEM_VRAM) / 1048576.0, static_cast<unsigned>(g_spare_targets.size()));
     }
     S().bound_fbo = ~0u;
@@ -1198,7 +1234,7 @@ void CreateTargetGl(VglTexture &texture) {
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_TRUE);
     glClearColor(0, 0, 0, 0);
-    glClearDepth(1.0);
+    ClearDepthWindow(1.0);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 }
 
@@ -1226,12 +1262,13 @@ bool BindTarget(VglTexture *texture) {
         texture->loads_depth = true;
     }
     if (g_gpuprof_left > 0) GpuProfMark(TargetLabel(texture));
+    if (g_hunt == kHuntFinish) glFinish();
     glBindFramebuffer(GL_FRAMEBUFFER, texture->fbo);
     S().prof_fbo_binds++;
     glViewport(0, 0, texture->info.pixel_width, texture->info.pixel_height);
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
-    glOrtho(-place.ox, texture->info.pixel_width - place.ox, 0, texture->info.pixel_height, 0, -1);
+    OrthoZ(-place.ox, texture->info.pixel_width - place.ox, 0, texture->info.pixel_height);
     glMatrixMode(GL_MODELVIEW);
     S().bound_fbo = texture->fbo;
     return true;
@@ -1292,7 +1329,7 @@ void DrawImageToScreen(VglTexture *image) {
     glViewport(0, 0, kScreenWidth, kScreenHeight);
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
-    glOrtho(0, kScreenWidth, kScreenHeight, 0, 0, -1); // y down
+    OrthoZ(0, kScreenWidth, kScreenHeight, 0); // y down
     glMatrixMode(GL_MODELVIEW);
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -1475,8 +1512,13 @@ void ApplyState(const DrawState &state) {
             glDepthFunc(GL_LESS); // GS z > buffer, with z stored as 1 - z
             break;
     }
+    if (DebugFlagOnce<8>("DC_VITA_TARGET_NO_DEPTH") && S().target != kMainTarget) {
+        // Testing: no depth test in targets sharing the main depth (is their depth what breaks characters?).
+        const VglTexture *t = Resolve(S().target);
+        if (t != nullptr && t->shared_depth) glDisable(GL_DEPTH_TEST);
+    }
     glDepthMask(state.depth_write ? GL_TRUE : GL_FALSE);
-    if (state.scissor && std::isfinite(state.scissor_rect.w) && std::isfinite(state.scissor_rect.h)) {
+    if (state.scissor && g_hunt != kHuntNoScissor && std::isfinite(state.scissor_rect.w) && std::isfinite(state.scissor_rect.h)) {
         ScissorLogical(state.scissor_rect, state.extend_scissor);
     } else {
         glDisable(GL_SCISSOR_TEST);
@@ -1598,9 +1640,9 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
     vglSetCircularPoolSize(24 * 1024 * 1024);
     // The GPU gathers a scene's geometry in the parameter buffer (sceGxm's default 16 MB, taken from
     // video memory); when it fills, the scene is rendered in parts. The game sends ~700 draws a frame.
-    // DC_VITA_PARAM_MB sets it (testing); default 32.
+    // DC_VITA_PARAM_MB sets it (testing); default 16: 32 left the menu no video memory for its targets.
     {
-        int param_mb = 32;
+        int param_mb = 16;
         if (const char *v = std::getenv("DC_VITA_PARAM_MB")) param_mb = std::atoi(v);
         if (param_mb >= 4 && param_mb <= 128) vglSetParamBufferSize(static_cast<uint32_t>(param_mb) * 1024u * 1024u);
         std::fprintf(stderr, "gfx: parameter buffer %d MB, always keep depth %d\n", param_mb, g_debug_always_keep_depth ? 1 : 0);
@@ -1632,11 +1674,12 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
     vglSetDisplayCallback(FlipHold);
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
-    glOrtho(0, kScreenWidth, kScreenHeight, 0, 0, -1); // pixels, y down; window depth = vertex z in [0, 1]
+    ApplyDepthRange();
+    OrthoZ(0, kScreenWidth, kScreenHeight, 0); // pixels, y down; window depth = vertex z in [0, 1]
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
     glDisable(GL_CULL_FACE);
-    glClearDepth(1.0);
+    ClearDepthWindow(1.0);
     S().ready = true;
     // The main image is drawn off screen at the letterboxed size, then copied to the screen at present;
     // two of them so the last frame stays readable as kPreviousFrame.
@@ -2534,7 +2577,8 @@ void main(float3 position, float3 normal, float2 texcoord, float4 color,
           uniform float4 pl0, uniform float4 pl1, uniform float4 pl2, uniform float4 pl3,
           uniform float4 pc0, uniform float4 pc1, uniform float4 pc2, uniform float4 pc3,
           float4 out gl_Position : POSITION, float4 out vcolor : COLOR, float2 out vtex : TEXCOORD0,
-          float out vfog : TEXCOORD1, float3 out vclip : TEXCOORD2)
+          float out vfog : TEXCOORD1, float3 out vclip : TEXCOORD2,
+          float3 out vscis0 : TEXCOORD3, float3 out vscis1 : TEXCOORD4)
 {
 #if SKINNED
     float3 P = float3(0.0, 0.0, 0.0);
@@ -2613,7 +2657,14 @@ void main(float3 position, float3 normal, float2 texcoord, float4 color,
     if (params3.z > 0.5) {
         // kProg0Scissor: inside the six planes of clip_or_view's clip space.
         float4 k = s0 * position.x + s1 * position.y + s2 * position.z + s3;
-        vclip.z = min(min(min(k.w - k.x, k.w + k.x), min(k.w - k.y, k.w + k.y)), min(k.w - k.z, k.w + k.z));
+        // Each plane's distance is its own varying, as gl_ClipDistance: the minimum of the six, interpolated,
+        // went negative inside big triangles whose corners lay beyond different planes, and cut holes
+        // through the middle of near walls, the floor and Max.
+        vscis0 = float3(k.w - k.x, k.w + k.x, k.w - k.y);
+        vscis1 = float3(k.w + k.y, k.w - k.z, k.w + k.z);
+    } else {
+        vscis0 = float3(1.0, 1.0, 1.0);
+        vscis1 = float3(1.0, 1.0, 1.0);
     }
     if (params2.y > 1.5) {
         vtex = gl_Position.xy / gl_Position.w * 0.5 + 0.5 + texcoord; // kMeshScreenUv
@@ -2627,11 +2678,13 @@ void main(float3 position, float3 normal, float2 texcoord, float4 color,
 
 const char *kMeshFragmentCg = R"(
 float4 main(float4 vcolor : COLOR, float2 vtex : TEXCOORD0, float vfog : TEXCOORD1, float3 vclip : TEXCOORD2,
+            float3 vscis0 : TEXCOORD3, float3 vscis1 : TEXCOORD4,
             uniform sampler2D tex,
             uniform float4 fparams, uniform float4 fogcol) : COLOR
 {
 #if DISCARDS
-    if (vclip.x < 0.0 || vclip.y < 0.0 || vclip.z < 0.0) discard;
+    if (vclip.x < 0.0 || vclip.y < 0.0) discard;
+    if (min(min(vscis0.x, vscis0.y), vscis0.z) < 0.0 || min(min(vscis1.x, vscis1.y), vscis1.z) < 0.0) discard;
 #endif
     float4 c;
     if (fparams.x > 0.5) {
@@ -3064,7 +3117,7 @@ void ExecMesh(const Vertex3D *vertices, size_t vertex_count, const uint32_t *ind
     g_sub_us[1] += ProfNow() - as_t0;
     float projection[16];
     std::memcpy(projection, mc.mvp, sizeof projection);
-    for (int c = 0; c < 4; c++) projection[c * 4 + 2] = mc.mvp[c * 4 + 3] - 2.0f * mc.mvp[c * 4 + 2];
+    for (int c = 0; c < 4; c++) projection[c * 4 + 2] = mc.mvp[c * 4 + 3] - (DepthZeroToOne() ? 1.0f : 2.0f) * mc.mvp[c * 4 + 2];
     if (g_elements != nullptr && (skinned || MeshProgramReady())) {
         DrawMeshGpu(nullptr, count, g_elements->vbo, projection, mc, p0, state.prog0_face, textured, state, skinned,
                     g_elements->ibo, first);
@@ -3304,7 +3357,7 @@ void ExecClear(bool clear_color, const uint8_t color[4], bool clear_depth, float
     if (clear_depth) {
         KeepDepthNow();
         glDepthMask(GL_TRUE);
-        glClearDepth(1.0 - depth); // GS depth 1 near: GL 0 near
+        ClearDepthWindow(1.0 - depth); // GS depth 1 near: GL 0 near
         bits |= GL_DEPTH_BUFFER_BIT;
     }
     if (bits) {
@@ -3377,7 +3430,7 @@ bool ExecBlit(TextureHandle src, Rect src_rect, TextureHandle dst, Rect dst_rect
     glMatrixMode(GL_PROJECTION);
     glPushMatrix();
     glLoadIdentity();
-    glOrtho(0, to->info.pixel_width, 0, to->info.pixel_height, 0, -1);
+    OrthoZ(0, to->info.pixel_width, 0, to->info.pixel_height);
     glMatrixMode(GL_MODELVIEW);
     S().target_sx = S().target_sy = 1.0f;
     DrawTexturedQuad(dx0, dy0, dx1 - dx0, dy1 - dy0, sx0 / fw, sy0 / fh, (sx1 - sx0) / fw, (sy1 - sy0) / fh, 1, 1);
@@ -3568,7 +3621,7 @@ bool NeedsMainDepth(const Command &c) {
     if (c.kind != Command::Kind::Mesh && c.kind != Command::Kind::Draw) return false;
     if (c.target != kMainTarget) {
         auto found = S().textures.find(c.target);
-        if (found == S().textures.end() || !found->second.info.shares_main_depth) return false;
+        if (found == S().textures.end() || !found->second.shared_depth) return false;
     }
     if (c.kind == Command::Kind::Mesh) return true;
     return c.state.depth_test != DepthTest::Always || c.state.depth_write || c.state.stencil_test;
@@ -4361,6 +4414,7 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
                 char shot[32];
                 std::snprintf(shot, sizeof shot, "shot_%d", ++shots_taken);
                 DumpTarget(Resolve(kMainTarget), shot);
+                std::fprintf(stderr, "gfx: %s taken in %s\n", shot, kHuntNames[g_hunt]);
                 std::fprintf(stderr, "gfx: %s: tick %d, %u commands:\n", shot, g_canonical_renders,
                              static_cast<unsigned>(commands->size()));
                 int index = 0;
@@ -4372,6 +4426,25 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
                 ShowToast("SCREENSHOT SAVED");
             }
             combo_was_down = combo_down;
+            static bool hunt_was_down = false;
+            const unsigned hunt_combo = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_TRIANGLE;
+            const bool hunt_down = (pad.buttons & hunt_combo) == hunt_combo;
+            if (hunt_down && !hunt_was_down) {
+                g_hunt = (g_hunt + 1) % kHuntCount;
+                vgl_no_tile_clip = g_hunt == kHuntNoTileClip;
+                ApplyDepthRange();
+                if (g_hunt == kHuntKeepDepth) {
+                    for (auto &entry : S().textures)
+                        if (entry.second.fbo != 0) {
+                            vglSetFramebufferStoreLoadMode(entry.second.fbo, GL_TRUE, GL_TRUE);
+                            entry.second.keeps_depth = entry.second.loads_depth = true;
+                        }
+                }
+                S().bound_fbo = ~0u;
+                std::fprintf(stderr, "gfx: %s (tick %d)\n", kHuntNames[g_hunt], g_canonical_renders);
+                ShowToast(kHuntNames[g_hunt]);
+            }
+            hunt_was_down = hunt_down;
             static bool winding_was_down = false;
             const unsigned winding = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_LEFT;
             const bool winding_down = (pad.buttons & winding) == winding;

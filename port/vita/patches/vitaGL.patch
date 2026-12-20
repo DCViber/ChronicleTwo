@@ -1,0 +1,194 @@
+diff --git a/source/framebuffers.c b/source/framebuffers.c
+index fed8e34..9deea00 100644
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -52,7 +52,7 @@ static void update_framebuffer_msaa(framebuffer *fb, SceGxmMultisampleMode mode)
+ 	}
+ 	if (fb->depthbuffer_state & DEPTHBUFFER_READY) {
+ #ifndef DEPTH_STENCIL_HACK
+-		mark_depth_stencil_as_dirty(&fb->depthbuffer);
++		if (!fb->depth_rb) mark_depth_stencil_as_dirty(&fb->depthbuffer);
+ #endif
+ 		fb->depthbuffer_state &= ~DEPTHBUFFER_READY;
+ 	}
+@@ -242,6 +242,7 @@ inline __attribute__((always_inline)) void glGenFramebuffers(GLsizei n, GLuint *
+ 			framebuffers[i].msaa_mode = SCE_GXM_MULTISAMPLE_NONE;
+ #endif
+ 			framebuffers[i].depthbuffer_state = DEPTHBUFFER_MISSING;
++			framebuffers[i].depth_rb = NULL;
+ 			framebuffers[i].target = NULL;
+ 			framebuffers[i].tex = NULL;
+ 		}
+@@ -271,6 +272,7 @@ void glGenRenderbuffers(GLsizei n, GLuint *ids) {
+ 			ids[j++] = (GLuint)&renderbuffers[i];
+ 			renderbuffers[i].active = GL_TRUE;
+ 			renderbuffers[i].wants_stencil = GL_FALSE;
++			renderbuffers[i].has_surface = GL_FALSE;
+ 		}
+ 		if (j >= n) {
+ 			break;
+@@ -310,7 +312,7 @@ void glDeleteFramebuffers(GLsizei n, const GLuint *ids) {
+ 			}
+ #ifndef DEPTH_STENCIL_HACK
+ 			if (fb->depthbuffer_state & DEPTHBUFFER_READY) {
+-				mark_depth_stencil_as_dirty(&fb->depthbuffer);
++				if (!fb->depth_rb) mark_depth_stencil_as_dirty(&fb->depthbuffer);
+ 			}
+ #endif
+ 		}
+@@ -328,6 +330,10 @@ void glDeleteRenderbuffers(GLsizei n, const GLuint *ids) {
+ 	while (n > 0) {
+ 		renderbuffer *rb = (renderbuffer *)ids[--n];
+ 		if (rb) {
++			if (rb->has_surface) {
++				mark_depth_stencil_as_dirty(&rb->surface);
++				rb->has_surface = GL_FALSE;
++			}
+ 			rb->active = GL_FALSE;
+ 		}
+ 	}
+@@ -394,7 +400,7 @@ void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum renderbu
+ 	// Discarding any previously bound hidden depth buffers
+ 	if (fb->depthbuffer_state & DEPTHBUFFER_READY) {
+ #ifndef DEPTH_STENCIL_HACK
+-		mark_depth_stencil_as_dirty(&fb->depthbuffer);
++		if (!fb->depth_rb) mark_depth_stencil_as_dirty(&fb->depthbuffer);
+ #endif
+ 		fb->depthbuffer_state &= ~DEPTHBUFFER_READY;
+ 	}
+@@ -408,6 +414,7 @@ void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum renderbu
+ 		} else {
+ 			fb->depthbuffer_state &= ~DEPTHBUFFER_WANTS_STENCIL;
+ 		}
++		fb->depth_rb = (void *)rb;
+ 		break;
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, attachment)
+@@ -430,7 +437,7 @@ void glNamedFramebufferRenderbuffer(GLuint target, GLenum attachment, GLenum ren
+ 	// Discarding any previously bound hidden depth buffers
+ 	if (fb->depthbuffer_state & DEPTHBUFFER_READY) {
+ #ifndef DEPTH_STENCIL_HACK
+-		mark_depth_stencil_as_dirty(&fb->depthbuffer);
++		if (!fb->depth_rb) mark_depth_stencil_as_dirty(&fb->depthbuffer);
+ #endif
+ 		fb->depthbuffer_state &= ~DEPTHBUFFER_READY;
+ 	}
+@@ -444,6 +451,7 @@ void glNamedFramebufferRenderbuffer(GLuint target, GLenum attachment, GLenum ren
+ 		} else {
+ 			fb->depthbuffer_state &= ~DEPTHBUFFER_WANTS_STENCIL;
+ 		}
++		fb->depth_rb = (void *)rb;
+ 		break;
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, attachment)
+diff --git a/source/gxm.c b/source/gxm.c
+index b6d2671..9056798 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "shared.h"
++extern int vgl_no_tile_clip;
+ 
+ #define MAX_SCENES_PER_FRAME 8 // Maximum amount of scenes per frame allowed by sceGxm per render target
+ 
+@@ -691,7 +692,20 @@ void scene_reset(void) {
+ 			
+ 			// If the depthbuffer is dirty, we re-gen it
+ 			if (!(active_write_fb->depthbuffer_state & DEPTHBUFFER_READY)) {
+-				init_depth_stencil_buffer(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state & DEPTHBUFFER_WANTS_STENCIL, VGL_FRAMEBUFFER_MSAA(active_write_fb));
++				renderbuffer *rb = (renderbuffer *)active_write_fb->depth_rb;
++				if (rb) {
++					// ChronicleTwo: the renderbuffer's memory, made once and shared by its framebuffers.
++					if (!rb->has_surface || rb->surface_w != active_write_fb->width || rb->surface_h != active_write_fb->height) {
++						if (rb->has_surface) mark_depth_stencil_as_dirty(&rb->surface);
++						init_depth_stencil_buffer(active_write_fb->width, active_write_fb->height, &rb->surface, rb->wants_stencil, VGL_FRAMEBUFFER_MSAA(active_write_fb));
++						rb->has_surface = GL_TRUE;
++						rb->surface_w = active_write_fb->width;
++						rb->surface_h = active_write_fb->height;
++					}
++					active_write_fb->depthbuffer = rb->surface;
++				} else {
++					init_depth_stencil_buffer(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state & DEPTHBUFFER_WANTS_STENCIL, VGL_FRAMEBUFFER_MSAA(active_write_fb));
++				}
+ #ifndef STORE_DEPTH_STENCIL
+ 				vglDepthStencilSurfaceSetForceStoreLoadMode(&active_write_fb->depthbuffer, active_write_fb->depthbuffer_state & DEPTHBUFFER_WANTS_STORE, active_write_fb->depthbuffer_state & DEPTHBUFFER_WANTS_LOAD);
+ #endif
+@@ -753,7 +767,7 @@ void scene_reset(void) {
+ 		}
+ 
+ #ifndef DISABLE_TILE_CLIPPER
+-		if (scissor_test_state) {
++		if (scissor_test_state && !vgl_no_tile_clip) {
+ 			sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_OUTSIDE, region.x, region.y, region.x + region.w - 1, region.y + region.h - 1);
+ 		}
+ #endif
+diff --git a/source/shared.h b/source/shared.h
+index 0f6a3d2..4678b03 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -609,6 +609,7 @@ typedef struct {
+ 	SceGxmRenderTarget *target;
+ 	SceGxmColorSurface colorbuffer;
+ 	SceGxmDepthStencilSurface depthbuffer;
++	void *depth_rb; // ChronicleTwo: the renderbuffer whose memory depthbuffer uses (not freed with the framebuffer)
+ 	SceGxmTextureFormat format;
+ 	int width;
+ 	int height;
+@@ -631,6 +632,12 @@ typedef struct {
+ typedef struct {
+ 	GLboolean active;
+ 	GLboolean wants_stencil;
++	// ChronicleTwo: the depth (and stencil) memory itself, shared by every framebuffer it is attached to.
++	// Upstream gave each framebuffer a hidden depth of its own, so two framebuffers "sharing" one
++	// renderbuffer never saw each other's depth.
++	GLboolean has_surface;
++	int surface_w, surface_h;
++	SceGxmDepthStencilSurface surface;
+ } renderbuffer;
+ 
+ // Sampler object struct
+@@ -1397,7 +1404,7 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
+ 			}
+ 			if (fb->depthbuffer_state & DEPTHBUFFER_READY) {
+ #ifndef DEPTH_STENCIL_HACK
+-				mark_depth_stencil_as_dirty(&fb->depthbuffer);
++				if (!fb->depth_rb) mark_depth_stencil_as_dirty(&fb->depthbuffer);
+ #endif
+ 				fb->depthbuffer_state &= ~DEPTHBUFFER_READY;
+ 			}
+diff --git a/source/tests.c b/source/tests.c
+index 454ec48..64bf2b6 100644
+--- a/source/tests.c
++++ b/source/tests.c
+@@ -34,6 +34,7 @@ GLboolean dirty_scissor_state = GL_FALSE; // Flag for when scissor test update m
+ // Scissor Test
+ scissor_region region; // Current scissor test region setup
+ GLboolean scissor_test_state = GL_FALSE; // Current state for GL_SCISSOR_TEST
++int vgl_no_tile_clip = 0; // ChronicleTwo test switch: never narrow the GPU's region clip to the scissor
+ SceGxmFragmentProgram *scissor_test_fragment_program; // Scissor test fragment program
+ vector4f *scissor_test_vertices = NULL; // Scissor test region vertices
+ #ifndef STORE_DEPTH_STENCIL
+@@ -356,7 +357,7 @@ void update_scissor_test() {
+ 
+ #ifndef DISABLE_TILE_CLIPPER
+ 	// Reducing GPU workload by performing tile granularity clipping
+-	if (scissor_test_state) {
++	if (scissor_test_state && !vgl_no_tile_clip) {
+ #ifndef HAVE_UNFLIPPED_FBOS
+ 		if (!is_rendering_display) {
+ 			uint32_t y = region.gl_y > 0 ? region.gl_y : 0;
+diff --git a/source/textures.c b/source/textures.c
+index 37e36b1..0ed2ae4 100644
+--- a/source/textures.c
++++ b/source/textures.c
+@@ -1879,7 +1879,7 @@ void glDeleteTextures(GLsizei n, const GLuint *gl_textures) {
+ 							gpu_free_texture(&texture_slots[i]);
+ 							if (fb->depthbuffer_state & DEPTHBUFFER_READY) {
+ #ifndef DEPTH_STENCIL_HACK
+-								mark_depth_stencil_as_dirty(&fb->depthbuffer);
++								if (!fb->depth_rb) mark_depth_stencil_as_dirty(&fb->depthbuffer);
+ #endif
+ 								fb->depthbuffer_state &= ~DEPTHBUFFER_READY;
+ 							}
