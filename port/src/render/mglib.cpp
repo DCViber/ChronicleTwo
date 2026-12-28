@@ -2133,11 +2133,6 @@ void mgEndFrame(mgCDrawManager *manager) {
     depth_next = kFirstAllocatedDepthSlot;
     frame_open = false;
     ++frame_count;
-#ifdef __vita__
-    // The Vita's loop has no PumpHost, which applies --input scripts on the PC: apply them here.
-    InputScriptApply(frame_count);
-    if (frame_count % 1800 == 0) std::fprintf(stderr, "input: game frame %d, pad 0 buttons %#x\n", frame_count, static_cast<unsigned>(InputGetPad(0).buttons));
-#endif
     CT_PROFILE_FRAME("Game");
     CT_PROFILE_MAIN_FRAME();
     CrashFrameEnd(frame_count);

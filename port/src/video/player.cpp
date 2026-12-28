@@ -284,6 +284,17 @@ std::shared_ptr<audio::PcmTrack> EmbeddedAudio(const vfs::Ref &file, bool &faile
                 if (swr_init(reader.resampler) < 0) {
                     return false;
                 }
+                // The whole track is decoded up front: reserve its length so growing does not briefly need twice it
+                // (a two-minute tutorial is over 20 MB of samples, more than the Vita has spare with the menu open).
+                double seconds = 0.0;
+                if (stream->duration > 0) {
+                    seconds = static_cast<double>(stream->duration) * av_q2d(stream->time_base);
+                } else if (reader.format->duration > 0) {
+                    seconds = static_cast<double>(reader.format->duration) / AV_TIME_BASE;
+                }
+                if (seconds > 0.0 && seconds < 3600.0) {
+                    track->samples.reserve(static_cast<std::size_t>(seconds * track->rate + track->rate) * 2);
+                }
             }
             if (!first_audio && frame->best_effort_timestamp != AV_NOPTS_VALUE) {
                 first_audio = av_rescale_q(frame->best_effort_timestamp, stream->time_base, {.num = 1, .den = track->rate});

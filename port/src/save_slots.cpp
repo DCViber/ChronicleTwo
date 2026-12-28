@@ -81,6 +81,17 @@ bool ListDirectory(const fs::path &path, std::vector<fs::path> &paths) {
     if (error == std::errc::no_such_file_or_directory) {
         return true;
     }
+#ifdef __vita__
+    if (error) {
+        // The Vita's C library need not report a missing folder as ENOENT; a missing folder holds no saves.
+        std::error_code missing;
+        const bool      exists = fs::exists(path, missing);
+        CT_LOG_WARN(Save, "save scan: cannot list {} ({}: {}; exists {})", PathsDisplay(path), error.value(), error.message(), exists);
+        if (!exists) {
+            return true;
+        }
+    }
+#endif
     if (error) {
         return false;
     }
@@ -88,6 +99,9 @@ bool ListDirectory(const fs::path &path, std::vector<fs::path> &paths) {
         paths.push_back(iter->path());
         iter.increment(error);
         if (error) {
+#ifdef __vita__
+            CT_LOG_WARN(Save, "save scan: listing {} stopped ({}: {})", PathsDisplay(path), error.value(), error.message());
+#endif
             return false;
         }
     }

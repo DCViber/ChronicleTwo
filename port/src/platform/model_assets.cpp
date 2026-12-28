@@ -201,21 +201,35 @@ std::unordered_map<std::string, std::shared_ptr<Document>> documents;
 #ifdef __vita__
 /**
  * Keys of documents, least recently used first. A parsed document of a main character runs to tens of megabytes, so
- * the Vita keeps only the newest few; anything still using an older one holds it alive itself.
+ * the Vita keeps only the newest few; anything still using an older one holds it alive itself. Big documents (a main
+ * character's 8-14 MB glTF) are listed apart: parsing one again needs ~130 MB at once, which a loaded scene lacks, so
+ * the newest two stay however many small ones follow.
  */
 std::list<std::string>   document_recency;
+std::list<std::string>   big_document_recency;
 constexpr std::size_t    kKeptDocuments = 4;
+constexpr std::size_t    kKeptBigDocuments = 2;
+constexpr std::uintmax_t kBigDocumentBytes = 4u << 20;
 
-void TouchDocument(const std::string &key) {
-    document_recency.remove(key);
-    document_recency.push_back(key);
-    while (document_recency.size() > kKeptDocuments) {
-        documents.erase(document_recency.front());
-        document_recency.pop_front();
+/**
+ * Every document parsed, also those dropped from documents: one still held by a live character is reused, not parsed
+ * again (a second copy of a main character would not fit).
+ */
+std::unordered_map<std::string, std::weak_ptr<Document>> live_documents;
+
+void TouchDocument(const std::string &key, bool big) {
+    auto &recency = big ? big_document_recency : document_recency;
+    const auto kept = big ? kKeptBigDocuments : kKeptDocuments;
+    recency.remove(key);
+    recency.push_back(key);
+    while (recency.size() > kept) {
+        documents.erase(recency.front());
+        recency.pop_front();
     }
+    std::erase_if(live_documents, [](const auto &entry) { return entry.second.expired(); });
 }
 #else
-void TouchDocument(const std::string &) {}
+void TouchDocument(const std::string &, bool) {}
 #endif
 
 /**
@@ -677,14 +691,20 @@ std::shared_ptr<Document> ReadBytes(std::span<const std::byte> bytes, const Json
     if (custom.at("schema_version") != 1) {
         throw std::runtime_error("unsupported native gameplay schema");
     }
-    BorrowedGltf     input(bytes, padded);
-    fastgltf::Parser parser;
-    // External buffers and images are resolved through datapack priority below, not by the parser.
-    auto parsed = parser.loadGltf(input, {}, fastgltf::Options::None);
-    if (parsed.error() != fastgltf::Error::None) {
-        throw std::runtime_error("invalid glTF: " + std::string(fastgltf::getErrorMessage(parsed.error())));
+    std::shared_ptr<fastgltf::Asset> asset;
+    {
+        // The parser keeps its JSON tape (tens of megabytes for a main character) until it goes: let it go before the
+        // buffers below are read.
+        BorrowedGltf     input(bytes, padded);
+        fastgltf::Parser parser;
+        // External buffers and images are resolved through datapack priority below, not by the parser.
+        auto parsed = parser.loadGltf(input, {}, fastgltf::Options::None);
+        if (parsed.error() != fastgltf::Error::None) {
+            throw std::runtime_error("invalid glTF: " + std::string(fastgltf::getErrorMessage(parsed.error())));
+        }
+        asset = std::make_shared<fastgltf::Asset>(std::move(parsed.get()));
     }
-    auto document = std::make_shared<Document>(std::make_shared<fastgltf::Asset>(std::move(parsed.get())));
+    auto document = std::make_shared<Document>(std::move(asset));
     document->custom = std::make_shared<Json>(custom);
     document->images = std::make_shared<Json>(custom.value("images", Json::array()));
     document->relative = relative;
@@ -745,12 +765,29 @@ std::shared_ptr<Document> Read(const std::filesystem::path &relative, bool allow
             }
             const auto stamp = path.Display() + '|' + vfs::Stamp(path);
             const auto key = stamp + '|' + (standard_only ? std::string("standard") : sidecar_identity);
+            const auto file_size = vfs::Size(path).value_or(0);
+#ifdef __vita__
+            const bool big = file_size >= kBigDocumentBytes;
+#else
+            const bool big = false;
+#endif
             if (const auto found = documents.find(key); found != documents.end()) {
                 auto document = found->second;
-                TouchDocument(key);
+                TouchDocument(key, big);
                 return document;
             }
+#ifdef __vita__
+            if (const auto live = live_documents.find(key); live != live_documents.end()) {
+                if (auto document = live->second.lock()) {
+                    documents.emplace(key, document);
+                    TouchDocument(key, big);
+                    return document;
+                }
+            }
+#endif
             std::vector<uint8_t> data;
+            // Room for the parser's padding up front: growing afterwards would double a main character's 13 MB.
+            data.reserve(static_cast<std::size_t>(file_size) + kJsonPadding);
             if (!datapacks::ReadFileBytes(path, data)) {
                 throw std::runtime_error("cannot read native glTF asset: " + relative.generic_string());
             }
@@ -765,14 +802,17 @@ std::shared_ptr<Document> Read(const std::filesystem::path &relative, bool allow
                 document->source = stamp;
             }
             documents.emplace(key, document);
-            TouchDocument(key);
 #ifdef __vita__
-            data = {};
+            live_documents[key] = document;
+#endif
+            TouchDocument(key, big);
+#ifdef __vita__
+            data = std::vector<uint8_t>(); // freed before the mark ('= {}' would keep the capacity)
             vita_memmark::Report("model", relative.generic_string().c_str(), mark);
 #endif
             return document;
         } catch (const std::exception &exception) {
-            error = exception.what();
+            error = relative.generic_string() + ": " + exception.what();
         }
     }
     throw std::runtime_error(error);
@@ -1650,6 +1690,8 @@ void Clear() {
     documents.clear();
 #ifdef __vita__
     document_recency.clear();
+    big_document_recency.clear();
+    live_documents.clear();
 #endif
     inverse_binds.clear();
     native_channels.clear();

@@ -41,6 +41,7 @@ extern "C" void vglSetupRenderTargetScenesNum(uint8_t display_size, uint8_t fbo_
 #include <atomic>
 #include <cstdint>
 #include <psp2/kernel/threadmgr.h>
+#include "platform/input_script.hpp"
 #include <pthread.h>
 
 namespace dc::platform {
@@ -104,6 +105,7 @@ static GLenum g_front_face = GL_CW;
 static const float kVolumeOffsets[] = {0.0f, 0.0f, 0.0f, 0.0f};
 // How shadow volumes pick their faces (L + R + Left cycles, testing): 0 GL culling, 1 culling done by
 // two-sided stencil ops, 2 the same with the sides swapped.
+void MgTextureLogPixelBytes(const char *when); // mg_texture.cpp: CPU texture pixel bytes (KZ_VITA_MEMLOG)
 static bool Diag(); // whether timing reports go to the log (DC_VITA_DIAG)
 static int g_volume_mode = 0; // GL culling, as the game asks
 // Shadows on or off: L + R + Left switches, and the choice is kept in ux0:data/chronicletwo/shadows.txt.
@@ -3584,7 +3586,14 @@ std::vector<uint8_t> PlanHoist(const Commands &commands) {
             case Command::Kind::Snapshot: write = c.dst; read = kMainTarget; break;
             case Command::Kind::MeshUpdate: break;
         }
+        // A target sharing the scene's depth (the character outline) must draw in order: hoisted, the
+        // first monster each frame was drawn before the room, left no depth, and Max and water drew over it.
+        const auto shares_depth = [](TextureHandle h) {
+            auto found = S().textures.find(h);
+            return found != S().textures.end() && found->second.shared_depth;
+        };
         bool ok = c.kind != Command::Kind::MeshUpdate && write != kNullTexture && write != kMainTarget &&
+                  !shares_depth(write) &&
                   write != kPreviousFrame && read != kMainTarget && read != kPreviousFrame &&
                   (read == kNullTexture || !has(tainted, read)) && !has(tainted, write) &&
                   (c.kind == Command::Kind::Blit || !has(read_late, write)); // a texture animation may land a frame early
@@ -4068,7 +4077,9 @@ void ClearStencil(uint8_t value, const LogicalRect *rect) {
 
 bool BlitTexture(TextureHandle src, Rect src_rect, TextureHandle dst, Rect dst_rect, Filter filter) {
     if (g_recording) {
-        if (g_drop_recording) return true;
+        // A copy into a kept image (the menu's grab of the game picture) is made once: kept even in a
+        // dropped tick, which runs only such copies (RenderList).
+        if (g_drop_recording && (src == kMainTarget || dst == kMainTarget || dst == kPreviousFrame)) return true;
         Command &c = g_recording->emplace_back(Command{Command::Kind::Blit});
         c.target = g_api_target;
         c.src = src;
@@ -4200,6 +4211,16 @@ void BeginRecording(RecordingKind kind) {
         for (int i = 0; i < 12; i++) last_logic[i] = g_logic_us[i];
         g_tick_drain_us = g_tick_upload_bytes = g_tick_creates = 0;
         g_last_begin_us = S().prof_record_start;
+        {
+            // Input scripts count game ticks: mglib's frame count stops advancing in the dungeon on the Vita.
+            static std::int64_t script_ticks = 0;
+            InputScriptApply(++script_ticks);
+            if (script_ticks % 600 == 0) std::fprintf(stderr, "input: game tick %lld\n", static_cast<long long>(script_ticks));
+        }
+        if (static const bool memlog = std::getenv("KZ_VITA_MEMLOG") != nullptr; memlog) {
+            static unsigned texmem_ticks = 0;
+            if (++texmem_ticks % 600 == 150) MgTextureLogPixelBytes("periodic");
+        }
     }
     S().recording = true;
     g_api_target = kMainTarget;
@@ -4350,6 +4371,29 @@ void CutCameraInterpolation() {}
 uint64_t g_last_present_us = 0;
 bool     g_skipping_tick = false;
 
+// A skipped tick draws no picture, but its copies into kept images must still happen: the menu takes its
+// background from the game picture once, as it opens, and with that tick skipped it stayed black. No
+// picture was drawn this tick, so the last one drawn is the main image, not kPreviousFrame.
+void RunSkippedTickCopies(const std::shared_ptr<Commands> &commands) {
+    auto copies = std::make_shared<Commands>();
+    for (const Command &c : *commands) {
+        if (c.kind == Command::Kind::Blit && c.src != kMainTarget && c.dst != kMainTarget && c.dst != kPreviousFrame) {
+            copies->push_back(c);
+        }
+    }
+    if (copies->empty()) return;
+    auto run = [copies] {
+        GlLock lock(g_gl_mutex);
+        Flush2D();
+        for (const Command &c : *copies) {
+            S().target = c.target;
+            ExecBlit(c.src == kPreviousFrame ? kMainTarget : c.src, c.src_rect, c.dst, c.dst_rect, c.filter);
+        }
+    };
+    if (g_worker_on) GlEnqueue(run);
+    else run();
+}
+
 bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
     TraceFirst("RenderList", g_trace_render_list,
                options.canonical ? "(canonical)" : options.present ? "(display, present)" : "(display)");
@@ -4374,6 +4418,7 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
         g_skipped_last = g_skipping_tick;
         if (g_skipping_tick) {
             g_skipped_ticks_window++;
+            RunSkippedTickCopies(found->second);
             return true;
         }
         std::shared_ptr<Commands> commands = found->second;

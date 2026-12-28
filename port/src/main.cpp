@@ -46,6 +46,8 @@
 #include "audio/sound_runtime.hpp"
 #include "platform/paths.hpp"
 #include "platform/settings.hpp"
+#include "platform/files.hpp"
+#include "save_slots.hpp"
 #include "platform/window.hpp"
 #include "present.hpp"
 #include "profile.hpp"
@@ -385,6 +387,27 @@ void LogSessionHeader() {
     CT_LOG_FILE_INFO("session {}: Dark Chronicle {} ({} build, {}), data version {}", LogSessionId(), commit, build,
                      os, KAZAROV_DATA_VERSION);
     CT_LOG_FILE_INFO("session: data {}, saves {}", Redacted(PathsDataRoot()), Redacted(PathsSaveRoot()));
+#ifdef __vita__
+    // Test switch: hold this many megabytes from start-up, to load a scene with as little memory left as later in play.
+    if (const char *ballast = std::getenv("DC_VITA_BALLAST_MB")) {
+        const std::size_t bytes = static_cast<std::size_t>(std::atoi(ballast)) << 20;
+        if (void *block = std::malloc(bytes)) {
+            std::memset(block, 1, bytes);
+            CT_LOG_FILE_INFO("ballast: holding {} MB", bytes >> 20);
+        }
+    }
+    // Test switch: read the save folder as the save screen does and log the result.
+    if (const char *probe = std::getenv("DC_VITA_SAVE_PROBE")) {
+        if (std::string_view(probe) == "write") {
+            // Writes a dummy slot 0 file (left for checking), as a save would.
+            const auto made = FilesCreateDirectory(SaveSlotsRoot());
+            const auto wrote = FilesWrite(SaveSlotsRoot() / "BESCES-51190dkcl0.json", "{}", 2, true);
+            CT_LOG_FILE_INFO("save probe: folder {}, write {}", static_cast<int>(made), static_cast<int>(wrote));
+        }
+        const auto list = SaveSlotScan(true);
+        CT_LOG_FILE_INFO("save probe: read_failed {}, {} saves, first free {}, {} names taken", list.read_failed, list.saves.size(), list.first_free, list.occupied.size());
+    }
+#endif
 }
 
 int Run(int argc, const char **argv) {

@@ -511,7 +511,7 @@ struct CatalogPixels {
     uint32_t                                      width = 0;      /**< Physical base canvas width. */
     uint32_t                                      height = 0;     /**< Physical base canvas height. */
     std::vector<std::vector<uint8_t>>             logical_levels; /**< Tightly packed retail-sized CPU mip images. */
-    std::vector<std::vector<uint8_t>>             baseline;       /**< CPU mip values before direct game edits. */
+    bool                                          aliased = false; /**< The canvas is already retail-sized, so the game's images are its levels and logical_levels stays empty. */
     std::shared_ptr<const NativePicture>          original;       /**< Immutable native registration identity. */
 };
 
@@ -585,8 +585,17 @@ bool RendererUp() {
  * Samples the physical canvases into tightly packed retail-sized CPU mip images.
  */
 void MakeLogicalPixels(const mgCTexture *texture, CatalogPixels &pixels) {
-    pixels.logical_levels.resize(pixels.levels.size());
     const uint32_t scale = pixels.width / (1u << texture->tex0.TW);
+    // A canvas at retail size with no padding is the logical image already: the game edits it in place, and no copy is
+    // kept (on the Vita this halves the CPU memory of textures).
+    pixels.aliased = scale == 1 && static_cast<uint32_t>(texture->width) == pixels.width &&
+                     static_cast<uint32_t>(texture->height) == pixels.height;
+    if (pixels.aliased) {
+        pixels.logical_levels.clear();
+        pixels.logical_levels.shrink_to_fit();
+        return;
+    }
+    pixels.logical_levels.resize(pixels.levels.size());
     for (size_t mip = 0; mip < pixels.levels.size(); ++mip) {
         const uint32_t width = std::max(1, texture->width >> mip);
         const uint32_t height = std::max(1, texture->height >> mip);
@@ -603,18 +612,22 @@ void MakeLogicalPixels(const mgCTexture *texture, CatalogPixels &pixels) {
             }
         }
     }
-    pixels.baseline = pixels.logical_levels;
 }
 
 /**
  * Associates the game's image pointers with the owned retail-sized mip buffers.
  */
 void BindLogicalPixels(mgCTexture *texture, CatalogPixels &pixels) {
+    auto &images = pixels.aliased ? pixels.levels : pixels.logical_levels;
     for (int mip = 0; mip < MG_TEXTURE_LEVEL_MAX; ++mip) {
-        texture->image[mip] = std::cmp_less(mip, pixels.logical_levels.size())
-                                  ? reinterpret_cast<u_long128 *>(pixels.logical_levels[mip].data())
-                                  : nullptr;
+        texture->image[mip] = std::cmp_less(mip, images.size()) ? reinterpret_cast<u_long128 *>(images[mip].data()) : nullptr;
     }
+}
+
+/** The game's base image of a catalog texture (its logical level 0, or the canvas when aliased); null when none. */
+const u_long128 *GameImage(const CatalogPixels &pixels) {
+    const auto &images = pixels.aliased ? pixels.levels : pixels.logical_levels;
+    return images.empty() ? nullptr : reinterpret_cast<const u_long128 *>(images[0].data());
 }
 
 u_long128 *AsQuadwords(const uint8_t *bytes) {
@@ -1535,8 +1548,7 @@ void MgTexturePixelsChanged(const mgCTexture *texture) {
     Entry &entry = found->second;
     if (auto stored = catalog_pixels.find(texture); stored != catalog_pixels.end()) {
         auto &pixels = stored->second;
-        if (!pixels.logical_levels.empty() &&
-            texture->image[0] != reinterpret_cast<u_long128 *>(pixels.logical_levels[0].data())) {
+        if (GameImage(pixels) != nullptr && texture->image[0] != GameImage(pixels)) {
             // A game-owned RAM buffer replaces the converted image in full.
             pixels.width = 1u << texture->tex0.TW;
             pixels.height = 1u << texture->tex0.TH;
@@ -1557,18 +1569,23 @@ void MgTexturePixelsChanged(const mgCTexture *texture) {
             entry.uploaded = false;
         } else {
             const uint32_t scale = pixels.width / (1u << texture->tex0.TW);
+            // Every write to the physical canvas resamples the logical images (MakeLogicalPixels), so a logical pixel
+            // the game left alone still equals the canvas pixel it was sampled from; one that differs is a game edit.
+            // Comparing there saves keeping a third copy of every texture's pixels.
             for (size_t mip = 0; mip < pixels.logical_levels.size(); ++mip) {
                 auto          &logical = pixels.logical_levels[mip];
-                auto          &baseline = pixels.baseline[mip];
                 const uint32_t width = std::max(1, texture->width >> mip);
                 const uint32_t physical_width = std::max(1u, pixels.width >> mip);
                 const uint32_t physical_height = std::max(1u, pixels.height >> mip);
                 for (size_t offset = 0; offset < logical.size(); offset += 4) {
-                    if (std::memcmp(logical.data() + offset, baseline.data() + offset, 4) == 0) {
-                        continue;
-                    }
                     const uint32_t x = (offset / 4 % width) * scale;
                     const uint32_t y = (offset / 4 / width) * scale;
+                    const uint32_t sample_x = std::min(physical_width - 1, x + scale / 2);
+                    const uint32_t sample_y = std::min(physical_height - 1, y + scale / 2);
+                    if (std::memcmp(logical.data() + offset,
+                                    pixels.levels[mip].data() + (static_cast<size_t>(sample_y) * physical_width + sample_x) * 4, 4) == 0) {
+                        continue;
+                    }
                     for (uint32_t py = y; py < std::min(y + scale, physical_height); ++py) {
                         for (uint32_t px = x; px < std::min(x + scale, physical_width); ++px) {
                             std::memcpy(pixels.levels[mip].data() + (static_cast<size_t>(py) * physical_width + px) * 4,
@@ -1576,7 +1593,6 @@ void MgTexturePixelsChanged(const mgCTexture *texture) {
                         }
                     }
                 }
-                baseline = logical;
             }
         }
     }
@@ -1602,6 +1618,32 @@ void MgTexturePixelsChanged(const mgCTexture *texture) {
         }
     }
 }
+
+#ifdef __vita__
+/** Logs the CPU bytes texture pixels hold, by kind (memory diagnosis on the Vita). */
+void MgTextureLogPixelBytes(const char *when) {
+    auto sum = [](const std::vector<std::vector<uint8_t>> &levels) {
+        std::size_t bytes = 0;
+        for (const auto &level : levels) {
+            bytes += level.capacity();
+        }
+        return bytes;
+    };
+    std::size_t padded = 0, logical = 0, original = 0;
+    std::unordered_set<const NativePicture *> seen;
+    for (const auto &[texture, pixels] : catalog_pixels) {
+        padded += sum(pixels.levels);
+        logical += sum(pixels.logical_levels);
+        if (pixels.original && seen.insert(pixels.original.get()).second) {
+            for (const auto &variant : pixels.original->variants) {
+                original += sum(variant.levels);
+            }
+        }
+    }
+    std::fprintf(stderr, "texmem %s: %zu textures, padded %.2f MB, logical %.2f MB, original %.2f MB\n", when,
+                 catalog_pixels.size(), padded / 1048576.0, logical / 1048576.0, original / 1048576.0);
+}
+#endif
 
 mgCTexture *MgTextureCreateColorVariant(const mgCTexture *source, char *name, MgTextureColorMode mode) {
     if (!source || !source->image[0] || source->bpp != 32 || source->width <= 0 || source->height <= 0) {
@@ -1730,8 +1772,8 @@ void MgTextureRefreshButtonGlyphs() {
     }
     applied = style;
     for (auto &[texture, pixels] : catalog_pixels) {
-        if (!pixels.record || !ButtonGlyphsTarget(pixels.record->name) || pixels.logical_levels.empty() ||
-            texture->image[0] != reinterpret_cast<u_long128 *>(pixels.logical_levels[0].data())) {
+        if (!pixels.record || !ButtonGlyphsTarget(pixels.record->name) || GameImage(pixels) == nullptr ||
+            texture->image[0] != GameImage(pixels)) {
             continue;
         }
         const auto               &variants = pixels.record->variants;
