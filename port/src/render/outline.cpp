@@ -208,8 +208,9 @@ int COutLineDraw::Draw(float scale, float alpha) {
     scale = OutlineScale(scale);
 
 #ifdef __vita__
-    // DC_VITA_OUTLINES=0: the pieces draw as if they had no outline (it is a few pixels wide on the Vita's screen).
-    static const bool outlines_off = [] { const char *v = std::getenv("DC_VITA_OUTLINES"); return v != nullptr && v[0] == '0'; }();
+    // The pieces draw as if they had no outline: it is a few pixels wide on the Vita's screen and costs about 3 ms a
+    // tick (DC_VITA_OUTLINES=1 draws it).
+    static const bool outlines_off = [] { const char *v = std::getenv("DC_VITA_OUTLINES"); return v == nullptr || v[0] != '1'; }();
 #else
     constexpr bool outlines_off = false;
 #endif
