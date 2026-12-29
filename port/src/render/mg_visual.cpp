@@ -312,6 +312,12 @@ void mgCVisualMDT::Initialize() {
     vu1_offset = 180;
 }
 
+#ifdef __vita__
+namespace gfx {
+bool VitaSkipHiddenDraws(); // gfx_vgl.cpp
+}
+#endif
+
 namespace {
 /**
  * Copies material colours and resolves its texture in the active manager.
@@ -1984,6 +1990,12 @@ uptr mgCVisualFixMDT::CreatePacket(mgCDrawManager * /*manager*/) {
 
 int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_manager) {
     CT_PROFILE_FINE_ZONE("Draw visual");
+#ifdef __vita__
+    // A tick whose picture won't be drawn throws its draws away: building them is most of a dungeon tick.
+    if (gfx::VitaSkipHiddenDraws()) {
+        return 0;
+    }
+#endif
     if (draw_manager == nullptr) {
         draw_manager = &mgDrawManager;
     }

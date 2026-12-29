@@ -35,6 +35,15 @@ void          InvalidateArenaGeneration(const mgCMemory &memory);
  *
  */
 bool ArenaStorageLive(const mgCMemory &memory);
+
+/**
+ * Counts for performance reports: liveness epoch changes, and lookups the liveness caches could not answer
+ * (storage liveness and generations, ArenaBuffer::Bytes), since the process started.
+ */
+struct LivenessStats {
+    std::uint64_t epochs = 0, storage_misses = 0, bytes_misses = 0, bytes_calls = 0;
+};
+LivenessStats CurrentLivenessStats();
 /**
  *
  * Retires stack leases while preserving unrelated completed heap blocks.

@@ -23,6 +23,8 @@ extern "C" void vglSetFramebufferStoreLoadMode(GLuint id, GLboolean store, GLboo
 extern "C" void vglSetupRenderTargetScenesNum(uint8_t display_size, uint8_t fbo_size); // our vitaGL build has it
 
 #include <algorithm>
+#include <string_view>
+#include "gfx/profile.hpp"
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -530,7 +532,15 @@ static std::unordered_map<uint64_t, bool>                       g_game_meshes;
 // draws into other images), 2 no 2D draws on the main image, 3 no 3D meshes, 4 main depth not kept.
 static int g_exp_mode = 0;
 static const char *const kExpNames[4] = {"normal", "side work first", "no copies of the main image", "side work first + no copies"};
+namespace dc2::memory { // mg_memory.hpp (the port's include path isn't this target's)
+struct LivenessStats {
+    std::uint64_t epochs = 0, storage_misses = 0, bytes_misses = 0, bytes_calls = 0;
+};
+LivenessStats CurrentLivenessStats();
+} // namespace dc2::memory
 static unsigned long long g_hoisted = 0;
+static unsigned long long g_hidden_sampled = 0; // DC2_PERF_ZONES=hidden: hidden ticks timed
+static unsigned long long g_rec_meshes = 0, g_rec_shared[3] = {}; // mesh commands recorded; constants shared (mc, p0, bones)
 static unsigned long long g_outline_groups = 0, g_outline_merged = 0; // outlined characters; those drawn with the one before
 // The character outline image and copies of it, so that overlapping outlined pieces can each have one while their
 // outline work runs together (PlanOutlineMerge). DC_VITA_OUTLINE_IMAGES sets how many in all (1 to 4, default 1):
@@ -1095,7 +1105,17 @@ void PresentImage(VglTexture *image) {
         if (Diag()) std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present; picture every %d ticks (picture takes %.1f ms, %.1f ticks left out to catch up; resolution %.0f%%, GPU tail %.1f ms; performance mode %d; monster shadows %d, tick %.1f ms); mesh draws %.0f with discards, %.0f without; 2D draws joined %.0f, batches %.0f\n", g_hoisted / 300.0, g_cadence, g_frame_ema_us.load() / 1000.0, g_late_skips / 300.0, g_dyn_wanted.load() * 100.0, g_tail_ema_us / 1000.0, g_perf_mode ? 1 : 0, g_shadow_budget, g_late_ema / 1000.0, g_draws_discard / 300.0, g_draws_plain / 300.0, g_batched_draws / 300.0, g_batch_flushes / 300.0);
         g_batched_draws = g_batch_flushes = 0;
         g_draws_discard = g_draws_plain = 0;
-        if (Diag()) std::fprintf(stderr, "prof:   outlined characters a present %.1f, drawn with the one before %.1f\n", g_outline_groups / 300.0, g_outline_merged / 300.0);
+        if (Diag()) std::fprintf(stderr, "prof:   outlined characters a present %.1f, drawn with the one before %.1f; mesh commands recorded %llu, sharing the last one's matrices %llu, lighting %llu, bones %llu\n", g_outline_groups / 300.0, g_outline_merged / 300.0, g_rec_meshes, g_rec_shared[0], g_rec_shared[1], g_rec_shared[2]);
+        g_rec_meshes = g_rec_shared[0] = g_rec_shared[1] = g_rec_shared[2] = 0;
+        if (g_hidden_sampled != 0) std::fprintf(stderr, "prof:   hidden ticks timed so far %llu\n", g_hidden_sampled);
+        {
+            static dc2::memory::LivenessStats last{};
+            const dc2::memory::LivenessStats now = dc2::memory::CurrentLivenessStats();
+            if (Diag()) std::fprintf(stderr, "prof:   arena liveness a present: epoch changes %.1f, storage lookups missed %.1f, buffer checks %.1f (missed %.1f)\n",
+                                     (now.epochs - last.epochs) / 300.0, (now.storage_misses - last.storage_misses) / 300.0,
+                                     (now.bytes_calls - last.bytes_calls) / 300.0, (now.bytes_misses - last.bytes_misses) / 300.0);
+            last = now;
+        }
         g_outline_groups = g_outline_merged = 0;
         g_hoisted = 0;
         g_late_skips = 0;
@@ -4510,6 +4530,32 @@ bool RecordMeshUpdate(MeshHandle mesh, uint32_t first, std::span<const Vertex3D>
     return true;
 }
 
+// Storage for one recording's mesh constants: carved from 64 KB blocks, and freed as a whole once the last
+// command holding a piece of it (each holds the block owner through an aliasing shared_ptr) is gone. No malloc
+// per mesh, and nothing for the GL thread to free piece by piece under the allocator's lock.
+struct RecArena {
+    std::vector<std::unique_ptr<std::byte[]>> blocks;
+    size_t                                    used = 0;
+    static constexpr size_t                   kBlock = 64 * 1024;
+    void *Take(size_t bytes) {
+        bytes = (bytes + 15) & ~size_t{15};
+        if (blocks.empty() || used + bytes > kBlock) {
+            blocks.push_back(std::make_unique_for_overwrite<std::byte[]>(std::max(kBlock, bytes)));
+            used = 0;
+        }
+        void *at = blocks.back().get() + used;
+        used += bytes;
+        return at;
+    }
+};
+std::shared_ptr<RecArena> g_rec_arena;
+template <class T> std::shared_ptr<T> RecCopy(const T &value) {
+    if (!g_rec_arena) g_rec_arena = std::make_shared<RecArena>();
+    static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>);
+    T *at = static_cast<T *>(g_rec_arena->Take(sizeof(T)));
+    std::memcpy(static_cast<void *>(at), &value, sizeof(T));
+    return std::shared_ptr<T>(g_rec_arena, at);
+}
 // The last mesh command's constants in this recording (RecordOrRunMesh), and the recording's size last time.
 std::shared_ptr<MeshConstants>  g_rec_mc;
 std::shared_ptr<Prog0Constants> g_rec_p0;
@@ -4530,8 +4576,10 @@ void RecordOrRunMesh(MeshHandle mesh, uint32_t first, uint32_t count, std::span<
         return;
     }
     if (g_drop_recording) return;
-    const uint64_t rec_t0 = ProfNow();
-    struct Done { uint64_t t; ~Done() { g_logic_us[8] += ProfNow() - t; } } done{rec_t0};
+    // Timed one call in 16 (scaled up): reading the clock twice a mesh cost a good part of what it measured.
+    const bool     timed = (g_rec_meshes++ & 15) == 0;
+    const uint64_t rec_t0 = timed ? ProfNow() : 0;
+    struct Done { bool timed; uint64_t t; ~Done() { if (timed) g_logic_us[8] += (ProfNow() - t) * 16; } } done{timed, rec_t0};
     Command &c = g_recording->emplace_back(Command{Command::Kind::Mesh});
     c.target = g_api_target;
     c.mesh = mesh;
@@ -4544,15 +4592,15 @@ void RecordOrRunMesh(MeshHandle mesh, uint32_t first, uint32_t count, std::span<
     // A model's pieces share its matrices and bones, and pieces of one material its lighting: the previous
     // mesh's copy serves when it holds the same, which a compare finds far faster than the Vita's malloc
     // (whose lock the GL thread, freeing the last picture's, also takes). The GL thread only reads them.
-    if (g_rec_mc && std::memcmp(g_rec_mc.get(), &mc, sizeof mc) == 0) c.mc = g_rec_mc;
-    else c.mc = g_rec_mc = std::make_shared<MeshConstants>(mc);
+    if (g_rec_mc && std::memcmp(g_rec_mc.get(), &mc, sizeof mc) == 0) { c.mc = g_rec_mc; g_rec_shared[0]++; }
+    else c.mc = g_rec_mc = RecCopy(mc);
     if (p0 != nullptr) {
-        if (g_rec_p0 && std::memcmp(g_rec_p0.get(), p0, sizeof *p0) == 0) c.p0 = g_rec_p0;
-        else c.p0 = g_rec_p0 = std::make_shared<Prog0Constants>(*p0);
+        if (g_rec_p0 && std::memcmp(g_rec_p0.get(), p0, sizeof *p0) == 0) { c.p0 = g_rec_p0; g_rec_shared[1]++; }
+        else c.p0 = g_rec_p0 = RecCopy(*p0);
     }
     if (palette != nullptr) {
-        if (g_rec_palette && std::memcmp(g_rec_palette.get(), palette, sizeof *palette) == 0) c.palette = g_rec_palette;
-        else c.palette = g_rec_palette = std::make_shared<Prog0Palette>(*palette);
+        if (g_rec_palette && std::memcmp(g_rec_palette.get(), palette, sizeof *palette) == 0) { c.palette = g_rec_palette; g_rec_shared[2]++; }
+        else c.palette = g_rec_palette = RecCopy(*palette);
     }
     c.binding = binding;
     c.state = state;
@@ -4574,6 +4622,14 @@ void DrawMeshImmediateProg0(std::span<const Vertex3D> vertices, std::span<const 
                             const MeshConstants &mc, const Prog0Constants &p0, const TextureBinding &binding,
                             const DrawState &state, const MeshTransform *, const Prog0Palette *palette) {
     RecordOrRunMesh(kNullMesh, 0, 0, vertices, indices, mc, &p0, binding, state, palette);
+}
+
+// Whether the game can leave out preparing this tick's draws: it is recording a picture that won't be drawn
+// (the GL thread busy, or the tick late), so every draw would be thrown away. DC_VITA_SKIP_HIDDEN=0: prepare
+// them anyway.
+bool VitaSkipHiddenDraws() {
+    static const bool off = [] { const char *v = std::getenv("DC_VITA_SKIP_HIDDEN"); return v != nullptr && v[0] == '0'; }();
+    return !off && g_recording != nullptr && g_drop_recording;
 }
 
 bool SnapshotFrame(TextureHandle dst) {
@@ -4746,12 +4802,22 @@ void BeginRecording(RecordingKind kind) {
         }
     }
     g_drop_recording = kind == RecordingKind::Game && g_worker_on && !g_tick_shown;
+    if (kind == RecordingKind::Game) {
+        // DC2_PERF_ZONES=hidden: the perf run's zones time only ticks whose picture is thrown away (sampling_fine
+        // stays on while the run measures).
+        static const bool hidden_only = [] { const char *v = std::getenv("DC2_PERF_ZONES"); return v != nullptr && std::string_view(v) == "hidden"; }();
+        if (hidden_only && gfx::profile::sampling_fine.load()) {
+            gfx::profile::sampling.store(g_drop_recording);
+            if (g_drop_recording) g_hidden_sampled++;
+        }
+    }
     g_recording = std::make_shared<Commands>();
     g_rec_game = kind == RecordingKind::Game;
     if (g_rec_game) g_recording->reserve(g_rec_last_size + g_rec_last_size / 8);
     g_rec_mc.reset();
     g_rec_p0.reset();
     g_rec_palette.reset();
+    g_rec_arena.reset();
 }
 
 DisplayListRef EndRecording() {
@@ -4785,6 +4851,7 @@ DisplayListRef EndRecording() {
     g_rec_mc.reset();
     g_rec_p0.reset();
     g_rec_palette.reset();
+    g_rec_arena.reset(); // the commands keep it
     auto *list = new DisplayList();
     g_lists[list] = std::move(g_recording);
     g_recording.reset();

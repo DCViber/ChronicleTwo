@@ -166,6 +166,8 @@ void EndLivenessLocked() {
     liveness_epoch.fetch_add(1, std::memory_order_acq_rel);
 }
 
+std::atomic<std::uint64_t> storage_misses{0}, bytes_misses{0}, bytes_calls{0};
+
 /**
  *
  * One arena's liveness and generation, valid while neither the registry nor the root mappings have changed.
@@ -470,6 +472,7 @@ bool ArenaStorageLive(const mgCMemory &memory) {
     if (cached.memory == &memory && cached.live && LivenessCacheCurrent(cached)) {
         return true;
     }
+    storage_misses.fetch_add(1, std::memory_order_relaxed);
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
     const LivenessEpochs  epochs = CurrentLivenessEpochs();
@@ -1005,6 +1008,13 @@ bool ArenaBuffer::SameIdentity(const ArenaBuffer &other) const noexcept {
            storage.data() == other.storage.data() && storage.size() == other.storage.size();
 }
 
+LivenessStats CurrentLivenessStats() {
+    return {.epochs = liveness_epoch.load(std::memory_order_relaxed),
+            .storage_misses = storage_misses.load(std::memory_order_relaxed),
+            .bytes_misses = bytes_misses.load(std::memory_order_relaxed),
+            .bytes_calls = bytes_calls.load(std::memory_order_relaxed)};
+}
+
 std::span<u8> ArenaBuffer::Bytes() const {
     if (storage.empty()) {
         return {};
@@ -1018,6 +1028,7 @@ std::span<u8> ArenaBuffer::Bytes() const {
     };
     thread_local std::array<LiveBytes, 4> live_bytes;
     thread_local unsigned                 live_next = 0;
+    bytes_calls.fetch_add(1, std::memory_order_relaxed);
     {
         const LivenessEpochs now = CurrentLivenessEpochs();
         for (const LiveBytes &known : live_bytes) {
@@ -1026,6 +1037,7 @@ std::span<u8> ArenaBuffer::Bytes() const {
             }
         }
     }
+    bytes_misses.fetch_add(1, std::memory_order_relaxed);
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
     const LivenessEpochs  epochs = CurrentLivenessEpochs();
