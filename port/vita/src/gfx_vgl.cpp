@@ -168,6 +168,33 @@ static void SaveAspectSetting() {
 static int g_volume_offset = 0;
 static int g_main_scenes = 1, g_other_scenes = 1;
 static unsigned long long g_drawcall_n[4] = {}, g_drawcall_us[4] = {}, g_drawcall_tris[4] = {};
+// 2D draw calls by time, and the first draw call of each scene (after a target bind) apart, 2D [0] or mesh [1]:
+// whether a 2D call's cost is its own or a new scene's start landing on it.
+static unsigned long long g_d2call_n[4] = {}, g_d2call_us[4] = {}, g_first_n[2] = {}, g_first_us[2] = {};
+static bool               g_scene_first = false; // no draw since the last target bind
+// Per target (by framebuffer, 0 the screen), since the last report: scenes begun and what their first draw calls
+// took. A target begun more often in a frame than its render target's scenes per frame makes the GPU catch up.
+struct TargetStat {
+    std::string        label;
+    unsigned long long binds = 0, first_n = 0, first_us = 0;
+};
+static std::unordered_map<GLuint, TargetStat> g_target_stats;
+static GLuint                                  g_stat_fbo = 0;
+static void NoteDrawCall(bool mesh, uint64_t took) {
+    if (g_scene_first) {
+        g_scene_first = false;
+        TargetStat &target = g_target_stats[g_stat_fbo];
+        target.first_n++;
+        target.first_us += took;
+        g_first_n[mesh ? 1 : 0]++;
+        g_first_us[mesh ? 1 : 0] += took;
+        if (mesh) return; // meshes keep their own histogram (below)
+    }
+    if (mesh) return;
+    const int bucket = took < 20 ? 0 : took < 50 ? 1 : took < 200 ? 2 : 3;
+    g_d2call_n[bucket]++;
+    g_d2call_us[bucket] += took;
+}
 // Snapshots of the main image: copied, or reused because the main image has not changed since but
 // for draws that sample the copy (a run of sprites over the frame); and the main depth's last user.
 static unsigned long long g_snap_copied = 0, g_snap_reused = 0, g_depth_dropped = 0;
@@ -526,7 +553,7 @@ extern "C" void VitaProfAdd(int slot, unsigned long long us) {
 extern "C" void chronicle_vgl_log(const char *format, ...) {
     if (std::strstr(format, "Circular pool overrun") != nullptr) return; // routine, and each line was a flush
     static int lines = 0;
-    if (lines++ > 3000) return;
+    if (lines++ > 40000) return; // a profiling vitaGL (HAVE_PROFILING) writes 8 lines every 30 frames
     std::fputs("vitagl: ", stderr);
     va_list args;
     va_start(args, format);
@@ -1061,6 +1088,26 @@ void PresentImage(VglTexture *image) {
                      g_drawcall_n[2] / 300.0, g_drawcall_us[2] / 300e3, g_drawcall_tris[2] / 300.0,
                      g_drawcall_n[3] / 300.0, g_drawcall_us[3] / 300e3, g_drawcall_tris[3] / 300.0);
         for (int i = 0; i < 4; i++) g_drawcall_n[i] = g_drawcall_us[i] = g_drawcall_tris[i] = 0;
+        if (Diag()) std::fprintf(stderr, "prof:   2D draw calls a present by time: <20us %.1f (%.2f ms), 20-50us %.1f (%.2f ms), 50-200us %.1f (%.2f ms), >200us %.1f (%.2f ms); first call of a scene: 2D %.1f (%.2f ms), mesh %.1f (%.2f ms)\n",
+                             g_d2call_n[0] / 300.0, g_d2call_us[0] / 300e3, g_d2call_n[1] / 300.0, g_d2call_us[1] / 300e3,
+                             g_d2call_n[2] / 300.0, g_d2call_us[2] / 300e3, g_d2call_n[3] / 300.0, g_d2call_us[3] / 300e3,
+                             g_first_n[0] / 300.0, g_first_us[0] / 300e3, g_first_n[1] / 300.0, g_first_us[1] / 300e3);
+        if (Diag() && !g_target_stats.empty()) {
+            std::vector<const TargetStat *> order;
+            for (const auto &[fbo, stat] : g_target_stats) order.push_back(&stat);
+            std::sort(order.begin(), order.end(), [](const TargetStat *a, const TargetStat *b) { return a->first_us > b->first_us; });
+            std::string line = "prof:   targets a present (scenes, their first draw calls' ms):";
+            char        part[96];
+            for (size_t i = 0; i < order.size() && i < 12; i++) {
+                std::snprintf(part, sizeof part, " %s %.1f (%.2f ms);", order[i]->label.c_str(), order[i]->binds / 300.0,
+                              order[i]->first_us / 300e3);
+                line += part;
+            }
+            std::fprintf(stderr, "%s\n", line.c_str());
+        }
+        g_target_stats.clear();
+        for (int i = 0; i < 4; i++) g_d2call_n[i] = g_d2call_us[i] = 0;
+        for (int i = 0; i < 2; i++) g_first_n[i] = g_first_us[i] = 0;
         {
             std::string names;
             for (const auto &[name, n] : g_snap_names) {
@@ -1285,6 +1332,13 @@ bool BindTarget(VglTexture *texture) {
     if (g_hunt == kHuntFinish) glFinish();
     glBindFramebuffer(GL_FRAMEBUFFER, texture->fbo);
     S().prof_fbo_binds++;
+    g_scene_first = true;
+    if (Diag()) {
+        TargetStat &stat = g_target_stats[texture->fbo];
+        if (stat.label.empty()) stat.label = TargetLabel(texture);
+        stat.binds++;
+        g_stat_fbo = texture->fbo;
+    }
     glViewport(0, 0, texture->info.pixel_width, texture->info.pixel_height);
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
@@ -1345,6 +1399,13 @@ void DrawTexturedQuad(float dx, float dy, float dw, float dh, float sx, float sy
 void DrawImageToScreen(VglTexture *image) {
     if (g_gpuprof_left > 0) GpuProfMark("present (screen copy and swap)");
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    g_scene_first = true;
+    if (Diag()) {
+        TargetStat &stat = g_target_stats[0];
+        if (stat.label.empty()) stat.label = "screen";
+        stat.binds++;
+        g_stat_fbo = 0;
+    }
     S().bound_fbo = 0;
     glViewport(0, 0, kScreenWidth, kScreenHeight);
     glMatrixMode(GL_PROJECTION);
@@ -1596,9 +1657,146 @@ void PushVertex(const Vertex2D &v, bool textured, float u_scale, float v_scale, 
     S().colors.push_back(static_cast<uint8_t>(std::min(alpha * 2, 255))); // GS alpha 0x80 is 1.0
 }
 
+// The 2D draws' own shader. vitaGL's fixed-function emulation cost ~400 us a draw call (2D, effects, HUD: about
+// 40 ms a picture in the dungeon); this does the same with a program of the port's own, as the meshes do:
+// position by the fixed-function projection and modelview, texture times colour, the alpha test as a discard.
+// DC_VITA_FFP_2D=1 goes back to the fixed-function path (testing).
+#define g_debug_ffp_2d DebugFlagOnce<9>("DC_VITA_FFP_2D")
+const char *k2dVertexCg = R"(
+void main(float3 position, float2 texcoord, float4 color,
+          uniform float4 m0, uniform float4 m1, uniform float4 m2, uniform float4 m3,
+          float4 out gl_Position : POSITION, float4 out vcolor : COLOR, float2 out vtex : TEXCOORD0)
+{
+    gl_Position = m0 * position.x + m1 * position.y + m2 * position.z + m3;
+    vcolor = color;
+    vtex = texcoord;
+}
+)";
+const char *k2dFragmentCg = R"(
+float4 main(float4 vcolor : COLOR, float2 vtex : TEXCOORD0, uniform sampler2D tex, uniform float4 fparams) : COLOR
+{
+    float4 c = vcolor;
+    if (fparams.x > 0.5) c = tex2D(tex, vtex) * vcolor;
+#if DISCARDS
+    float f = fparams.y;
+    float a = c.a;
+    float r = fparams.z;
+    bool keep = true;
+    if (f < 1.5) keep = false;                  // never
+    else if (f < 2.5) keep = true;              // always
+    else if (f < 3.5) keep = a < r;
+    else if (f < 4.5) keep = a <= r;
+    else if (f < 5.5) keep = abs(a - r) < 0.004;
+    else if (f < 6.5) keep = a >= r;
+    else if (f < 7.5) keep = a > r;
+    else keep = abs(a - r) >= 0.004;
+    if (!keep) discard;
+#endif
+    return c;
+}
+)";
+struct Program2D {
+    GLuint program = 0;
+    GLint  m[4] = {-1, -1, -1, -1}, fparams = -1;
+    bool   tried = false;
+};
+Program2D g_2d_programs[2]; // [alpha test]
+
+GLuint CompileCg(GLenum type, const char *source) {
+    GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &source, nullptr);
+    glCompileShader(shader);
+    GLint ok = 0;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024] = {};
+        glGetShaderInfoLog(shader, sizeof log - 1, nullptr, log);
+        std::fprintf(stderr, "gfx: 2D %s shader failed to compile: %s\n", type == GL_CG_VERTEX_SHADER_EXT ? "vertex" : "fragment", log);
+        return 0;
+    }
+    return shader;
+}
+
+const Program2D *Program2DReady(bool alpha_test) {
+    Program2D &p = g_2d_programs[alpha_test ? 1 : 0];
+    if (!p.tried) {
+        p.tried = true;
+        const std::string fragment = std::string(alpha_test ? "#define DISCARDS 1\n" : "#define DISCARDS 0\n") + k2dFragmentCg;
+        const GLuint      vs = CompileCg(GL_CG_VERTEX_SHADER_EXT, k2dVertexCg);
+        const GLuint      fs = CompileCg(GL_CG_FRAGMENT_SHADER_EXT, fragment.c_str());
+        if (vs != 0 && fs != 0) {
+            p.program = glCreateProgram();
+            glAttachShader(p.program, vs);
+            glAttachShader(p.program, fs);
+            glBindAttribLocation(p.program, 0, "position");
+            glBindAttribLocation(p.program, 1, "texcoord");
+            glBindAttribLocation(p.program, 2, "color");
+            glLinkProgram(p.program);
+            char name[4] = {'m', '0', 0, 0};
+            for (int i = 0; i < 4; i++) {
+                name[1] = static_cast<char>('0' + i);
+                p.m[i] = glGetUniformLocation(p.program, name);
+            }
+            p.fparams = glGetUniformLocation(p.program, "fparams");
+            std::fprintf(stderr, "gfx: 2D shader%s ready (program %u, m0 %d fparams %d)\n", alpha_test ? " (alpha test)" : "",
+                         p.program, p.m[0], p.fparams);
+        }
+    }
+    return p.program != 0 ? &p : nullptr;
+}
+
+// Draws with the 2D shader; false when it is not available (the caller uses the fixed-function path).
+bool DrawArrays2D(GLenum mode, bool textured, const float *positions, const float *uvs, const uint8_t *colors, size_t count,
+                  const DrawState &state) {
+    if (g_debug_ffp_2d) return false;
+    const bool       alpha_test = state.alpha_test && state.alpha_func != AlphaFunc::Always;
+    const Program2D *p = Program2DReady(alpha_test);
+    if (p == nullptr) return false;
+    // The fixed-function matrices, as vitaGL would apply them (BindTarget's ortho, or a CPU mesh's projection).
+    float projection[16], modelview[16], mvp[16];
+    glGetFloatv(GL_PROJECTION_MATRIX, projection);
+    glGetFloatv(GL_MODELVIEW_MATRIX, modelview);
+    for (int c = 0; c < 4; c++) {
+        for (int r = 0; r < 4; r++) {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; k++) sum += projection[k * 4 + r] * modelview[c * 4 + k];
+            mvp[c * 4 + r] = sum;
+        }
+    }
+    if (g_cur_program != p->program) { glUseProgram(p->program); g_cur_program = p->program; }
+    for (int i = 0; i < 4; i++) glUniform4fv(p->m[i], 1, mvp + i * 4);
+    static constexpr float kFuncCode[] = {1, 2, 3, 4, 5, 6, 7, 8}; // AlphaFunc order, as ApplyState's kFuncs
+    float fparams[4] = {textured ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
+    if (alpha_test) {
+        fparams[1] = kFuncCode[static_cast<int>(state.alpha_func)];
+        fparams[2] = std::min(1.0f, state.alpha_ref / 128.0f);
+    }
+    glUniform4fv(p->fparams, 1, fparams);
+    glDisable(GL_ALPHA_TEST);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glEnableVertexAttribArray(2);
+    for (GLuint unused = 3; unused <= 5; unused++) glDisableVertexAttribArray(unused); // left on by mesh draws
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, positions);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, uvs); // filled for every vertex, textured or not
+    glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, 0, colors);
+    const uint64_t d2_t0 = ProfNow();
+    glDrawArrays(mode, 0, static_cast<GLsizei>(count));
+    const uint64_t d2_took = ProfNow() - d2_t0;
+    g_sub_us[6] += d2_took;
+    NoteDrawCall(false, d2_took);
+    g_d2_verts += count;
+    S().draws_this_frame++;
+    return true;
+}
+
 void DrawArrays(GLenum mode, bool textured, const float *positions, const float *uvs, const uint8_t *colors,
-                size_t count) {
+                size_t count, const DrawState *state = nullptr) {
     if (count == 0) {
+        return;
+    }
+    if (state != nullptr && DrawArrays2D(mode, textured, positions, uvs, colors, count, *state)) {
         return;
     }
     glEnableClientState(GL_VERTEX_ARRAY);
@@ -1615,13 +1813,15 @@ void DrawArrays(GLenum mode, bool textured, const float *positions, const float 
     UseFfp();
     const uint64_t d2_t0 = ProfNow();
     glDrawArrays(mode, 0, static_cast<GLsizei>(count));
-    g_sub_us[6] += ProfNow() - d2_t0;
+    const uint64_t d2_took = ProfNow() - d2_t0;
+    g_sub_us[6] += d2_took;
+    NoteDrawCall(false, d2_took);
     g_d2_verts += count;
     S().draws_this_frame++;
 }
 
-void DrawScratch(GLenum mode, bool textured) {
-    DrawArrays(mode, textured, S().positions.data(), S().uvs.data(), S().colors.data(), S().positions.size() / 3);
+void DrawScratch(GLenum mode, bool textured, const DrawState &state) {
+    DrawArrays(mode, textured, S().positions.data(), S().uvs.data(), S().colors.data(), S().positions.size() / 3, &state);
 }
 
 } // namespace
@@ -1732,7 +1932,14 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
         std::fprintf(stderr, "gfx: render target driver memory at %ux%u: 1 scene %u KB, 2 %u KB, 4 %u KB, 8 %u KB\n", mw, mh,
                      rt_mem(mw, mh, 1) / 1024, rt_mem(mw, mh, 2) / 1024, rt_mem(mw, mh, 4) / 1024, rt_mem(mw, mh, 8) / 1024);
         g_main_scenes = rt_mem(mw, mh, 8) * 3 <= 3u * 1024 * 1024 ? 8 : 4;
-        g_other_scenes = rt_mem(mw, mh, 4) * 24 <= 4u * 1024 * 1024 ? 4 : 2;
+        // The other targets: a target begun more often in a frame than this waits for the GPU at the extra scene
+        // (the dungeon's effect targets took ~4.5 ms several times a picture at 2). Their driver memory comes from
+        // the 12 MB kept outside vitaGL; DC_VITA_OTHER_SCENES sets it (testing).
+        g_other_scenes = rt_mem(mw, mh, 4) * 24 <= 9u * 1024 * 1024 ? 4 : 2;
+        if (const char *v = std::getenv("DC_VITA_OTHER_SCENES")) {
+            const int n = std::atoi(v);
+            if (n >= 1 && n <= 16) g_other_scenes = n;
+        }
         std::fprintf(stderr, "gfx: scenes per frame: main images %d, other targets %d\n", g_main_scenes, g_other_scenes);
         vglSetupRenderTargetScenesNum(1, static_cast<uint8_t>(g_main_scenes));
     }
@@ -2175,7 +2382,7 @@ void Flush2D() {
     g_batch2d.active = false;
     if (!S().positions.empty()) {
         g_batch_flushes++;
-        DrawScratch(GL_TRIANGLES, g_batch2d.textured);
+        DrawScratch(GL_TRIANGLES, g_batch2d.textured, g_batch2d.state);
     }
     S().positions.clear();
     S().uvs.clear();
@@ -2277,7 +2484,7 @@ void ExecDraw2DCore(Primitive primitive, std::span<const Vertex2D> vertices, con
     g_sub_us[5] += ProfNow() - d2b_t0;
     if (lines || !g_batching2d) {
         DrawScratch(primitive == Primitive::Lines ? GL_LINES : primitive == Primitive::LineStrip ? GL_LINE_STRIP : GL_TRIANGLES,
-                    textured);
+                    textured, state);
         S().positions.clear();
         S().uvs.clear();
         S().colors.clear();
@@ -3014,6 +3221,7 @@ void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float
         // How the draw calls' time is spread: a steady cost each, or a few calls that wait (the GPU
         // behind, its command buffers full).
         const uint64_t took = tl_t0 - dr_t0;
+        NoteDrawCall(true, took);
         const int      bucket = took < 20 ? 0 : took < 50 ? 1 : took < 200 ? 2 : 3;
         g_drawcall_n[bucket]++;
         g_drawcall_us[bucket] += took;
@@ -3257,7 +3465,7 @@ void ExecMesh(const Vertex3D *vertices, size_t vertex_count, const uint32_t *ind
     glPushMatrix();
     glLoadMatrixf(projection);
     glMatrixMode(GL_MODELVIEW);
-    DrawArrays(GL_TRIANGLES, textured, positions->data(), uvs->data(), colors->data(), positions->size() / 3);
+    DrawArrays(GL_TRIANGLES, textured, positions->data(), uvs->data(), colors->data(), positions->size() / 3, &state);
     glMatrixMode(GL_PROJECTION);
     glPopMatrix();
     glMatrixMode(GL_MODELVIEW);
