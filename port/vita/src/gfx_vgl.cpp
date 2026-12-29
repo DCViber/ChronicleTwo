@@ -253,8 +253,14 @@ static double                            g_tail_ema_us = 0.0;
 static int                               g_dyn_hold = 0;
 static constexpr float                   kDynMin = 0.70f;
 // Steered by the GPU's time for a picture (the fence), not the tail the GL thread sees, which swung
-// from under 1 ms to 15 ms at the same scale.
-static constexpr bool                    kDynEnabled = true;
+// from under 1 ms to 15 ms at the same scale. Off unless DC_VITA_DYNRES=1: that time counts the wait in the
+// display queue too, so with the game's update the limit (pictures every ~70 ms) it read 60-110 ms at any
+// scale and took the picture, HUD and all, down to 70% for nothing.
+static bool DynEnabled() {
+    static const bool on = [] { const char *v = std::getenv("DC_VITA_DYNRES"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+#define kDynEnabled DynEnabled()
 // Even pacing: each picture stays on screen for the cadence's number of vertical blanks (vitaGL's
 // swap interval), so pictures every 2 ticks come out every 33 ms instead of whenever they finish.
 static int                               g_cadence_low = 0;
@@ -525,6 +531,15 @@ static std::unordered_map<uint64_t, bool>                       g_game_meshes;
 static int g_exp_mode = 0;
 static const char *const kExpNames[4] = {"normal", "side work first", "no copies of the main image", "side work first + no copies"};
 static unsigned long long g_hoisted = 0;
+static unsigned long long g_outline_groups = 0, g_outline_merged = 0; // outlined characters; those drawn with the one before
+// The character outline image and copies of it, so that overlapping outlined pieces can each have one while their
+// outline work runs together (PlanOutlineMerge). DC_VITA_OUTLINE_IMAGES sets how many in all (1 to 4, default 1):
+// with copies, a chest near Max on screen lost part of its near side on the Vita (not understood yet).
+static gfx::TextureHandle g_outline_image = 0, g_outline_extra[3] = {0, 0, 0};
+static int OutlineExtras() {
+    static const int n = [] { const char *v = std::getenv("DC_VITA_OUTLINE_IMAGES"); const int k = v ? std::atoi(v) : 1; return std::clamp(k, 1, 4) - 1; }();
+    return n;
+}
 static unsigned long long g_logic_us[12] = {};
 static const char *const kLogicNames[12] = {"loop", "move", "edit mode|dungeon draw", "camera|player draw", "area clip|snd driver", "main draw|dungeon map", "mouse|monsters", "after draw|dungeon sound", "recording", "snd se seq", "dungeon shadows", "character shadows"};
 // The same for the ticks whose picture is drawn only, and why the others were not shown.
@@ -1080,6 +1095,8 @@ void PresentImage(VglTexture *image) {
         if (Diag()) std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present; picture every %d ticks (picture takes %.1f ms, %.1f ticks left out to catch up; resolution %.0f%%, GPU tail %.1f ms; performance mode %d; monster shadows %d, tick %.1f ms); mesh draws %.0f with discards, %.0f without; 2D draws joined %.0f, batches %.0f\n", g_hoisted / 300.0, g_cadence, g_frame_ema_us.load() / 1000.0, g_late_skips / 300.0, g_dyn_wanted.load() * 100.0, g_tail_ema_us / 1000.0, g_perf_mode ? 1 : 0, g_shadow_budget, g_late_ema / 1000.0, g_draws_discard / 300.0, g_draws_plain / 300.0, g_batched_draws / 300.0, g_batch_flushes / 300.0);
         g_batched_draws = g_batch_flushes = 0;
         g_draws_discard = g_draws_plain = 0;
+        if (Diag()) std::fprintf(stderr, "prof:   outlined characters a present %.1f, drawn with the one before %.1f\n", g_outline_groups / 300.0, g_outline_merged / 300.0);
+        g_outline_groups = g_outline_merged = 0;
         g_hoisted = 0;
         g_late_skips = 0;
         if (Diag()) std::fprintf(stderr, "prof:   mesh draw calls a present by time: <20us %.1f (%.2f ms, %.0f tris), 20-50us %.1f (%.2f ms, %.0f tris), 50-200us %.1f (%.2f ms, %.0f tris), >200us %.1f (%.2f ms, %.0f tris)\n",
@@ -2097,6 +2114,15 @@ TextureHandle NamedRenderTarget(std::string_view name, uint32_t logical_width, u
     }
     TextureHandle handle = CreateRenderTarget(logical_width, logical_height, has_alpha, share_main_depth, frame_target);
     S().named.emplace(std::string(name), handle);
+    if (name == "outline" && share_main_depth) {
+        for (TextureHandle &extra : g_outline_extra) {
+            if (extra != 0) DestroyTexture(extra);
+            extra = 0;
+        }
+        g_outline_image = handle;
+        for (int k = 0; k < OutlineExtras(); k++)
+            g_outline_extra[k] = CreateRenderTarget(logical_width, logical_height, has_alpha, share_main_depth, frame_target);
+    }
     std::fprintf(stderr, "gfx: target \"%.*s\" %ux%u (%u named)\n", static_cast<int>(name.size()), name.data(), logical_width,
                  logical_height, static_cast<unsigned>(S().named.size()));
     return handle;
@@ -3833,6 +3859,128 @@ std::vector<uint8_t> PlanHoist(const Commands &commands) {
     return hoist;
 }
 
+// Each outlined character comes as a group: a clear of part of the outline image (which shares the main depth),
+// the character's meshes into it, then copies of that part onto the main image (four edges, an alpha reset and the
+// body). Each group leaves the main image and comes back: a new GPU scene each time, past the main image's 8 a frame
+// on a busy floor (each extra scene waits ~1.5 ms for the GPU). Consecutive groups whose parts of the screen don't
+// overlap give the same picture with all their outline-image work first and then all their copies in their order:
+// a group's outline work touches only its own part of the outline image and the depth, which the earlier groups'
+// copies neither read nor write there. Returns the order to run the commands in (empty: as they are).
+// DC_VITA_OUTLINE_MERGE=0 turns it off.
+constexpr uint32_t kOrderSlotShift = 28, kOrderIndexMask = (1u << kOrderSlotShift) - 1;
+std::vector<uint32_t> PlanOutlineMerge(const Commands &commands, const std::vector<uint8_t> &hoisted) {
+    static const bool off = [] { const char *v = std::getenv("DC_VITA_OUTLINE_MERGE"); return v && v[0] == '0'; }();
+    if (off) return {};
+    struct Box {
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+        void  Add(float x, float y) { x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y); }
+        bool  Empty() const { return x1 < x0; }
+        bool  Meets(const Box &o) const { return !Empty() && !o.Empty() && x0 < o.x1 && o.x0 < x1 && y0 < o.y1 && o.y0 < y1; }
+    };
+    struct Group {
+        size_t begin, copies, end; // outline work [begin, copies), copies [copies, end)
+        Box    work, read, depth;  // the outline work's part; what the copies sample; where the copies use depth
+    };
+    const auto shares_depth = [](TextureHandle h) {
+        if (h == kMainTarget || h == kPreviousFrame || h == kNullTexture) return false;
+        auto found = S().textures.find(h);
+        return found != S().textures.end() && found->second.shared_depth;
+    };
+    // The group starting at i, if one does.
+    const auto group_at = [&](size_t i, Group &g) {
+        const Command &clear = commands[i];
+        if (clear.kind != Command::Kind::Clear || !clear.has_rect || clear.clear_depth || clear.clear_stencil ||
+            !shares_depth(clear.target)) return false;
+        const TextureHandle t = clear.target;
+        g = Group{i, 0, 0, {}, {}, {}};
+        g.work.Add(clear.rect.x, clear.rect.y);
+        g.work.Add(clear.rect.x + clear.rect.w, clear.rect.y + clear.rect.h);
+        size_t j = i + 1;
+        for (; j < commands.size(); j++) {
+            const Command &c = commands[j];
+            if (c.target != t || (c.kind != Command::Kind::Mesh && c.kind != Command::Kind::Draw)) break;
+            const TextureHandle r = c.binding.texture;
+            if (r == t || r == kMainTarget || r == kPreviousFrame) return false;
+            if (c.kind == Command::Kind::Draw)
+                for (const Vertex2D &v : c.vertices) g.work.Add(v.x, v.y);
+        }
+        g.copies = j;
+        for (; j < commands.size(); j++) {
+            const Command &c = commands[j];
+            if (c.kind != Command::Kind::Draw || c.target != kMainTarget ||
+                (c.binding.texture != t && c.binding.texture != kNullTexture)) break;
+            const bool uses_depth = c.state.depth_test != DepthTest::Always || c.state.depth_write || c.state.stencil_test;
+            for (const Vertex2D &v : c.vertices) {
+                if (c.binding.texture == t) g.read.Add(v.u, v.v);
+                if (uses_depth) g.depth.Add(v.x, v.y);
+            }
+        }
+        g.end = j;
+        return g.copies > i + 1 && g.end > g.copies;
+    };
+    // The images a group can use: the outline image itself (slot 0) and its copies that exist.
+    int slots = 1;
+    for (int k = 0; k < OutlineExtras(); k++) {
+        const VglTexture *extra = g_outline_extra[k] != 0 ? Resolve(g_outline_extra[k]) : nullptr;
+        if (extra == nullptr || extra->fbo == 0) break;
+        slots = k + 2;
+    }
+    std::vector<uint32_t> order;
+    std::vector<Group>    run;
+    std::vector<int>      run_slot;
+    bool                  changed = false;
+    const auto emit_run = [&] {
+        for (size_t n = 0; n < run.size(); n++)
+            for (size_t k = run[n].begin; k < run[n].copies; k++) order.push_back(static_cast<uint32_t>(k) | (static_cast<uint32_t>(run_slot[n]) << kOrderSlotShift));
+        for (size_t n = 0; n < run.size(); n++)
+            for (size_t k = run[n].copies; k < run[n].end; k++) order.push_back(static_cast<uint32_t>(k) | (static_cast<uint32_t>(run_slot[n]) << kOrderSlotShift));
+        if (run.size() > 1) { changed = true; g_outline_merged += run.size() - 1; }
+        run.clear();
+        run_slot.clear();
+    };
+    order.reserve(commands.size());
+    for (size_t i = 0; i < commands.size();) {
+        // Side commands run before the main image's; between two groups they don't part them.
+        if (i < hoisted.size() && hoisted[i]) {
+            order.push_back(static_cast<uint32_t>(i++));
+            continue;
+        }
+        Group g;
+        if (!group_at(i, g)) {
+            emit_run();
+            order.push_back(static_cast<uint32_t>(i++));
+            continue;
+        }
+        g_outline_groups++;
+        if (DumpThisPicture())
+            std::fprintf(stderr, "dump: outline group %zu-%zu-%zu work %.0f,%.0f-%.0f,%.0f read %.0f,%.0f-%.0f,%.0f depth %s\n", g.begin, g.copies,
+                         g.end, g.work.x0, g.work.y0, g.work.x1, g.work.y1, g.read.x0, g.read.y0, g.read.x1, g.read.y1,
+                         g.depth.Empty() ? "none" : "used");
+        // The depth is shared by all the images; an image can't hold two groups that overlap.
+        int  slot = -1;
+        bool fits = !run.empty() && commands[run.back().begin].target == commands[i].target;
+        for (const Group &earlier : run)
+            if (g.work.Meets(earlier.depth)) fits = false;
+        const int group_slots = commands[i].target == g_outline_image ? slots : 1;
+        for (int k = 0; fits && slot < 0 && k < group_slots; k++) {
+            bool free = true;
+            for (size_t n = 0; n < run.size(); n++)
+                if (run_slot[n] == k && (g.work.Meets(run[n].work) || g.work.Meets(run[n].read))) free = false;
+            if (free) slot = k;
+        }
+        if (slot < 0) {
+            emit_run();
+            slot = 0;
+        }
+        run.push_back(g);
+        run_slot.push_back(slot);
+        i = g.end;
+    }
+    emit_run();
+    if (!changed) order.clear();
+    return order;
+}
+
 void NoteMainWrite(const Command &c) {
     return;
     if (!g_snap_tracking || g_snap_fresh.empty()) return;
@@ -4171,9 +4319,31 @@ void Run(const Commands &commands, bool draws_on_main_only) {
     }
     std::vector<uint8_t> snap_skip;
     if (!draws_on_main_only) snap_skip = PlanSnapshots(commands);
-    for (size_t i = 0; i < commands.size(); i++) {
-        const Command &c = commands[i];
-        if (!draws_on_main_only && last_depth < commands.size() && i == last_depth + 1) {
+    std::vector<uint32_t> order;
+    if (!draws_on_main_only) {
+        GlLock lock(g_gl_mutex);
+        order = PlanOutlineMerge(commands, hoist);
+    }
+    // In a changed order, the main depth is let go of after the last command needing it has run.
+    size_t last_depth_step = last_depth;
+    if (!order.empty() && last_depth < commands.size()) {
+        GlLock lock(g_gl_mutex);
+        for (size_t step = order.size(); step-- > 0;) {
+            if (NeedsMainDepth(commands[order[step] & kOrderIndexMask])) { last_depth_step = step; break; }
+        }
+    }
+    for (size_t step = 0; step < commands.size(); step++) {
+        const size_t   i = order.empty() ? step : (order[step] & kOrderIndexMask);
+        const int      slot = order.empty() ? 0 : static_cast<int>(order[step] >> kOrderSlotShift);
+        // A group given one of the outline image's copies: this command with the copy in its place.
+        Command        swapped;
+        if (slot > 0) {
+            swapped = commands[i];
+            if (swapped.target == g_outline_image) swapped.target = g_outline_extra[slot - 1];
+            if (swapped.binding.texture == g_outline_image) swapped.binding.texture = g_outline_extra[slot - 1];
+        }
+        const Command &c = slot > 0 ? swapped : commands[i];
+        if (!draws_on_main_only && last_depth < commands.size() && step == last_depth_step + 1) {
             GlLock lock(g_gl_mutex);
             Flush2D();
             LetGoOfMainDepth();
@@ -4240,7 +4410,10 @@ void Run(const Commands &commands, bool draws_on_main_only) {
 } // namespace
 
 void Draw2D(Primitive primitive, std::span<const Vertex2D> vertices, const TextureBinding &binding,
-            const DrawState &state, const Presentation2D *) {
+            const DrawState &state, const Presentation2D *presentation) {
+    // Only for display frames redrawn between ticks, which this renderer doesn't make; Kazarov's leaves them out of
+    // the tick's picture too. (The outline's full-screen alpha reset: twelve full-screen fills a picture.)
+    if (presentation != nullptr && presentation->presentation_only) return;
     TraceFirst("Draw2D", g_trace_draw2d, DrawingToScreen() ? "(main)" : "(render target)");
     if (g_recording) {
         if (g_drop_recording) return;
@@ -4337,6 +4510,12 @@ bool RecordMeshUpdate(MeshHandle mesh, uint32_t first, std::span<const Vertex3D>
     return true;
 }
 
+// The last mesh command's constants in this recording (RecordOrRunMesh), and the recording's size last time.
+std::shared_ptr<MeshConstants>  g_rec_mc;
+std::shared_ptr<Prog0Constants> g_rec_p0;
+std::shared_ptr<Prog0Palette>   g_rec_palette;
+size_t                          g_rec_last_size = 0; // the game recording's, which alone is sized from it
+bool                            g_rec_game = false;
 void RecordOrRunMesh(MeshHandle mesh, uint32_t first, uint32_t count, std::span<const Vertex3D> vertices,
                      std::span<const uint32_t> indices, const MeshConstants &mc, const Prog0Constants *p0,
                      const TextureBinding &binding, const DrawState &state, const Prog0Palette *palette = nullptr) {
@@ -4362,9 +4541,19 @@ void RecordOrRunMesh(MeshHandle mesh, uint32_t first, uint32_t count, std::span<
         c.mesh_vertices.assign(vertices.begin(), vertices.end());
         c.mesh_indices.assign(indices.begin(), indices.end());
     }
-    c.mc = std::make_shared<MeshConstants>(mc);
-    if (p0 != nullptr) c.p0 = std::make_shared<Prog0Constants>(*p0);
-    if (palette != nullptr) c.palette = std::make_shared<Prog0Palette>(*palette);
+    // A model's pieces share its matrices and bones, and pieces of one material its lighting: the previous
+    // mesh's copy serves when it holds the same, which a compare finds far faster than the Vita's malloc
+    // (whose lock the GL thread, freeing the last picture's, also takes). The GL thread only reads them.
+    if (g_rec_mc && std::memcmp(g_rec_mc.get(), &mc, sizeof mc) == 0) c.mc = g_rec_mc;
+    else c.mc = g_rec_mc = std::make_shared<MeshConstants>(mc);
+    if (p0 != nullptr) {
+        if (g_rec_p0 && std::memcmp(g_rec_p0.get(), p0, sizeof *p0) == 0) c.p0 = g_rec_p0;
+        else c.p0 = g_rec_p0 = std::make_shared<Prog0Constants>(*p0);
+    }
+    if (palette != nullptr) {
+        if (g_rec_palette && std::memcmp(g_rec_palette.get(), palette, sizeof *palette) == 0) c.palette = g_rec_palette;
+        else c.palette = g_rec_palette = std::make_shared<Prog0Palette>(*palette);
+    }
     c.binding = binding;
     c.state = state;
 }
@@ -4558,6 +4747,11 @@ void BeginRecording(RecordingKind kind) {
     }
     g_drop_recording = kind == RecordingKind::Game && g_worker_on && !g_tick_shown;
     g_recording = std::make_shared<Commands>();
+    g_rec_game = kind == RecordingKind::Game;
+    if (g_rec_game) g_recording->reserve(g_rec_last_size + g_rec_last_size / 8);
+    g_rec_mc.reset();
+    g_rec_p0.reset();
+    g_rec_palette.reset();
 }
 
 DisplayListRef EndRecording() {
@@ -4587,6 +4781,10 @@ DisplayListRef EndRecording() {
         S().prof_ticks++;
         S().prof_record_start = 0;
     }
+    if (g_rec_game && g_recording && !g_recording->empty()) g_rec_last_size = std::min<size_t>(g_recording->size(), 2048);
+    g_rec_mc.reset();
+    g_rec_p0.reset();
+    g_rec_palette.reset();
     auto *list = new DisplayList();
     g_lists[list] = std::move(g_recording);
     g_recording.reset();
