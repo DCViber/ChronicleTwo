@@ -971,6 +971,11 @@ bool InclusiveLogicalRect(const mgRect<int> &rect, gfx::Rect &out) {
  * Finds the texel scale of a converted texture image or its animation target.
  */
 float TextureScale(gfx::TextureHandle handle) {
+    // The frame itself is no render target entry or texture image (the handle is reserved), and every mesh
+    // drawn into it asks.
+    if (handle == gfx::kMainTarget) {
+        return 1.0f;
+    }
     for (const auto &[key, target] : render_targets) {
         if (target.handle == handle) {
             return target.texture_scale;

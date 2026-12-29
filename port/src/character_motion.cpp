@@ -44,6 +44,19 @@ std::unordered_map<const Mot_List *, Set> &Registry() {
 }
 
 /**
+ * The span covering every registered set's storage, so that arena allocations elsewhere (every packet the
+ * renderer writes) skip the walk over the registry. Recomputed after a set is forgotten, on the next use.
+ */
+struct StorageBounds {
+    std::uintptr_t first = 0, last = 0;
+    bool           stale = false;
+};
+StorageBounds &Bounds() {
+    static StorageBounds bounds;
+    return bounds;
+}
+
+/**
  * Last posed action by frame tree root.
  */
 std::unordered_map<const mgCFrame *, Posed> &PosedActions() {
@@ -172,13 +185,27 @@ void Register(Mot_List *anchor, std::vector<Action> actions, std::span<const std
     Forget(anchor);
     std::memcpy(anchor->unk_1C, &next_stamp, sizeof(next_stamp));
     Registry().insert_or_assign(anchor, Set{.stamp = next_stamp, .actions = std::move(actions), .storage = storage, .anchor = allocation});
+    if (!storage.empty()) {
+        StorageBounds &bounds = Bounds();
+        const auto     first = reinterpret_cast<std::uintptr_t>(storage.data());
+        const auto     last = first + storage.size();
+        if (bounds.first == bounds.last) {
+            bounds.first = first;
+            bounds.last = last;
+        } else {
+            bounds.first = std::min(bounds.first, first);
+            bounds.last = std::max(bounds.last, last);
+        }
+    }
 }
 
 void Forget(const Mot_List *anchor) {
     if (!anchor) {
         return;
     }
-    Registry().erase(anchor);
+    if (Registry().erase(anchor) != 0) {
+        Bounds().stale = true;
+    }
     std::erase_if(PosedActions(), [anchor](const auto &entry) { return entry.second.anchor == anchor; });
 }
 
@@ -186,6 +213,27 @@ void ForgetStorage(const void *begin, const void *end) {
     const auto first = reinterpret_cast<std::uintptr_t>(begin);
     const auto last = reinterpret_cast<std::uintptr_t>(end);
     if (first >= last || Registry().empty()) {
+        return;
+    }
+    StorageBounds &bounds = Bounds();
+    if (bounds.stale) {
+        bounds = {};
+        for (const auto &[anchor, set] : Registry()) {
+            if (set.storage.empty()) {
+                continue;
+            }
+            const auto set_first = reinterpret_cast<std::uintptr_t>(set.storage.data());
+            const auto set_last = set_first + set.storage.size();
+            if (bounds.first == bounds.last) {
+                bounds.first = set_first;
+                bounds.last = set_last;
+            } else {
+                bounds.first = std::min(bounds.first, set_first);
+                bounds.last = std::max(bounds.last, set_last);
+            }
+        }
+    }
+    if (bounds.first == bounds.last || last <= bounds.first || bounds.last <= first) {
         return;
     }
     std::vector<const Mot_List *> released;
@@ -210,6 +258,7 @@ void ForgetPose(const mgCFrame *root) {
 
 void Clear() {
     Registry().clear();
+    Bounds() = {};
     PosedActions().clear();
 }
 

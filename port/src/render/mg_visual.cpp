@@ -1692,10 +1692,13 @@ void SubmitRuns(const GroupDraw &group, const std::vector<RunDraw> &runs) {
         return;
     }
 
+    CT_PROFILE_SECTIONS(submit_part);
+    CT_PROFILE_FINE_SECTION(submit_part, "Visual submit: interpolation scope");
     mgPortInterpScope scope(group.object, kMgPortFrameTeleportDistance);
     gfx::DrawState    state = group.state;
 
     for (const RunDraw &draw : runs) {
+        CT_PROFILE_FINE_SECTION(submit_part, "Visual submit: draw mesh");
         state.prog0_face = draw.run.face_flags;
 
         const gfx::Prog0Palette *palette = group.palette ? &*group.palette : nullptr;
@@ -1712,8 +1715,10 @@ void SubmitRuns(const GroupDraw &group, const std::vector<RunDraw> &runs) {
             mgPortDrawMeshImmediateProg0(draw.geometry->vertices, indices, group.mesh, group.prog0, draw.binding, state,
                                          &group.transform, palette);
         }
+        CT_PROFILE_FINE_SECTION(submit_part, "Visual submit: observe body");
         ObserveSubmittedBody(group, draw, state);
     }
+    CT_PROFILE_FINE_SECTION(submit_part, "Visual submit: end interpolation scope");
 }
 
 // Maps the clip space of the guard band onto the visible extent: the extent's centre and half sizes sit inside
@@ -2018,6 +2023,8 @@ int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_mana
     for (mgFACE_GROUP *group = face_group, *end = nullptr; group != nullptr; group = end) {
         // Consecutive groups with one material and microprogram draw identically, so they batch together.
         CT_PROFILE_FINE_ZONE("Draw visual group");
+        CT_PROFILE_SECTIONS(group_part);
+        CT_PROFILE_FINE_SECTION(group_part, "Visual group: find its run");
         end = group->next;
         while (end != nullptr && end->material == group->material && end->vu_program == group->vu_program) {
             end = end->next;
@@ -2026,6 +2033,7 @@ int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_mana
 
         // A deferred group is built straight into its pooled packet, and a direct one into storage kept
         // between calls: a GroupDraw is about 3 KB, too much to build and copy for every group.
+        CT_PROFILE_FINE_SECTION(group_part, "Visual group: packet");
         u_long128   *packet = nullptr;
         std::size_t  index = 0;
         GroupPacket *deferred = nullptr;
@@ -2056,6 +2064,7 @@ int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_mana
             binding.wrap_v = mgPortWrapV(mat->texture->clamp_bits);
         }
 
+        CT_PROFILE_FINE_SECTION(group_part, "Visual group: copy the record");
         draw.mesh = record.mesh;
         draw.prog0 = record.prog0;
         if ((record.prog0.flags & gfx::kProg0Skinned) != 0) {
@@ -2070,6 +2079,7 @@ int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_mana
         draw.state = record.state;
         draw.state.cull = gfx::Prog0CullMode(draw.prog0);
         draw.object = object;
+        CT_PROFILE_FINE_SECTION(group_part, "Visual group: stress body");
         draw.body = dc2::debug::DungeonStressCurrentBody();
         draw.body_mapping = {};
         draw.body_extent = {};
@@ -2096,6 +2106,7 @@ int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_mana
             }
         }
 
+        CT_PROFILE_FINE_SECTION(group_part, "Visual group: geometry and runs");
         runs.clear();
         std::shared_ptr<const mgVisualGroupMesh> geometry = GroupMesh(group, end);
         if (geometry) {
@@ -2113,6 +2124,7 @@ int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_mana
 
         // Eight bytes of capture, so std::function keeps the closure inline instead of allocating it (here
         // and again when the packet draw is fetched to run). The epoch's low half is enough to tell epochs apart.
+        CT_PROFILE_FINE_SECTION(group_part, "Visual group: register the packet draw");
         const auto index32 = static_cast<std::uint32_t>(index);
         const auto epoch32 = static_cast<std::uint32_t>(GroupPackets().epoch);
         mgPortSetPacketDraw(packet, [index32, epoch32] {
@@ -2123,6 +2135,7 @@ int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_mana
             }
         });
 
+        CT_PROFILE_FINE_SECTION(group_part, "Visual group: add the packet");
         const int block = mat->texture != nullptr ? mat->texture->block : -1;
         draw_manager->AddPacket(block, common, packet, group->vu_program);
     }

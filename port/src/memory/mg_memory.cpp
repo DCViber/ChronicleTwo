@@ -711,7 +711,15 @@ namespace {
 void RecordArenaAllocation(const mgCMemory &memory, const void *start, std::size_t bytes, LeaseKind kind = LeaseKind::Allocation) {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
-    auto                 &state = registry.values[&memory];
+    // The registry's states are never erased and an unordered_map's elements stay put, so the last one found
+    // stays good; read and written under the mutex.
+    static const mgCMemory *last_memory = nullptr;
+    static ArenaState      *last_state = nullptr;
+    if (last_memory != &memory) {
+        last_state = &registry.values[&memory];
+        last_memory = &memory;
+    }
+    auto &state = *last_state;
     if (state.next_lease == std::numeric_limits<std::uint64_t>::max()) {
         std::abort();
     }
@@ -1001,8 +1009,26 @@ std::span<u8> ArenaBuffer::Bytes() const {
     if (storage.empty()) {
         return {};
     }
+    // A live answer holds until the liveness epochs move: every change that retires a lease, renews a
+    // generation or rebinds an arena moves them first (EndLivenessLocked), and the rest only adds or grows
+    // leases. The renderer asks for the same few buffers hundreds of times a tick (each packet it adds).
+    struct LiveBytes {
+        ArenaBuffer   buffer;
+        std::uint64_t epoch = 0, mapping_epoch = 0;
+    };
+    thread_local std::array<LiveBytes, 4> live_bytes;
+    thread_local unsigned                 live_next = 0;
+    {
+        const LivenessEpochs now = CurrentLivenessEpochs();
+        for (const LiveBytes &known : live_bytes) {
+            if (known.epoch == now.epoch && known.mapping_epoch == now.mapping_epoch && known.buffer.SameIdentity(*this)) {
+                return storage;
+            }
+        }
+    }
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    const LivenessEpochs  epochs = CurrentLivenessEpochs();
     const auto            logical = registry.values.find(owner);
     const auto            source = registry.values.find(backing_owner);
     if (logical == registry.values.end() || source == registry.values.end() ||
@@ -1015,6 +1041,10 @@ std::span<u8> ArenaBuffer::Bytes() const {
     const auto *lease = FindLease(source->second, allocation);
     if (lease != nullptr && address >= lease->start && address - lease->start < lease->bytes &&
         storage.size() <= lease->bytes - static_cast<std::size_t>(address - lease->start)) {
+        LiveBytes &slot = live_bytes[live_next++ % live_bytes.size()];
+        slot.buffer = *this;
+        slot.epoch = epochs.epoch;
+        slot.mapping_epoch = epochs.mapping_epoch;
         return storage;
     }
     return {};
@@ -1161,6 +1191,10 @@ struct PeakEntry {
     bool             heap;
     int              capacity;
     int              peak;
+    // A heap arena in stack mode: its other blocks' total, worked out once for this stack block, so that each
+    // allocation from the stack adds stack_used to it instead of walking every block again.
+    const mgMEMORY_BLOCK *base_block = nullptr;
+    long long             base_total = 0;
     // Arenas may be destroyed without MemoryForget, so the log prints this copy and never dereferences memory.
     NameCopy name;
 };
@@ -1172,9 +1206,16 @@ std::vector<PeakEntry> &PeakTable() {
 }
 
 PeakEntry *FindPeak(const mgCMemory *memory) {
-    for (PeakEntry &entry : PeakTable()) {
-        if (entry.memory == memory) {
-            return &entry;
+    // The table only grows, so an index stays good; the renderer's packets come from one arena at a time.
+    static std::size_t       last = 0; // checked before use, so another thread changing it only costs a search
+    std::vector<PeakEntry>  &table = PeakTable();
+    if (last < table.size() && table[last].memory == memory) {
+        return &table[last];
+    }
+    for (std::size_t i = 0; i < table.size(); i++) {
+        if (table[i].memory == memory) {
+            last = i;
+            return &table[i];
         }
     }
 
@@ -1184,6 +1225,7 @@ PeakEntry *FindPeak(const mgCMemory *memory) {
 void ResetPeak(const mgCMemory *memory, bool heap, int capacity) {
     PeakEntry *entry = FindPeak(memory);
     PeakEntry  fresh{.memory = memory, .heap = heap, .capacity = capacity, .peak = 0, .name = {}};
+    fresh.base_block = nullptr;
     std::memcpy(fresh.name.data(), memory->name, sizeof(memory->name));
 
     if (entry == nullptr) {
@@ -1235,9 +1277,40 @@ void NotePeak(const mgCMemory &memory) {
         return;
     }
 
+    entry->base_block = nullptr;
     const int used = entry->heap ? HeapAllocatedQuadwords(memory) : memory.stack_used;
 
     entry->peak = std::max(used, entry->peak);
+}
+
+/**
+ * NotePeak for an allocation from the arena's stack. In a heap arena's stack mode the other blocks don't change
+ * while the stack grows, so their total is kept from the first allocation of the stack block.
+ */
+void NoteStackPeak(const mgCMemory &memory) {
+    PeakEntry *entry = FindPeak(&memory);
+
+    if (entry == nullptr) {
+        return;
+    }
+    if (!entry->heap) {
+        entry->peak = std::max(memory.stack_used, entry->peak);
+        return;
+    }
+    if (memory.stack_block == nullptr || memory.heap_top == nullptr || !dc2::memory::ArenaStorageLive(memory)) {
+        NotePeak(memory);
+        return;
+    }
+    if (entry->base_block != memory.stack_block) {
+        long long total = 0;
+        for (const mgMEMORY_BLOCK *block = memory.heap_top->next; block->next != nullptr; block = block->next) {
+            total += static_cast<long long>(block->size);
+        }
+        entry->base_block = memory.stack_block;
+        entry->base_total = total;
+    }
+    const long long used = entry->base_total + memory.stack_used;
+    entry->peak = std::max(static_cast<int>(std::min(used, static_cast<long long>(INT_MAX))), entry->peak);
 }
 
 [[noreturn]] void Overflow(const mgCMemory &memory, long long used) {
@@ -1287,7 +1360,7 @@ u_long128 *AllocQuadwords(mgCMemory &memory, int size, Contents contents = Conte
     if (contents == Contents::Released) {
         Reuse(data, size);
     }
-    NotePeak(memory);
+    NoteStackPeak(memory);
     return data;
 }
 
@@ -1325,7 +1398,7 @@ void GrowLastRun(const u_long128 *buffer, std::size_t bytes) {
     run.quadwords = quadwords;
     dc2::memory::GrowArenaAllocation(memory, run.start,
                                      static_cast<std::size_t>(quadwords) * sizeof(u_long128));
-    NotePeak(memory);
+    NoteStackPeak(memory);
 }
 
 void AlignStack(mgCMemory &memory) {

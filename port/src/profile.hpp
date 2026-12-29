@@ -66,6 +66,9 @@ inline void RefreshEnabled() {
 #define CT_PROFILE_SECTION(variable, name) \
     do {                                   \
     } while (false)
+#define CT_PROFILE_FINE_SECTION(variable, name) \
+    do {                                        \
+    } while (false)
 #else
 #include "gfx/profile.hpp"
 
@@ -95,6 +98,12 @@ private:
 #define CT_PROFILE_SECTION(variable, name)                                                          \
     do {                                                                                           \
         static ::gfx::profile::Site &ct_section_site = ::gfx::profile::RegisterSite(name);         \
+        (variable).Mark(ct_section_site);                                                          \
+    } while (false)
+// As CT_PROFILE_SECTION, timed only with fine zones on (DC2_PERF_ZONES=fine).
+#define CT_PROFILE_FINE_SECTION(variable, name)                                                     \
+    do {                                                                                           \
+        static ::gfx::profile::Site &ct_section_site = ::gfx::profile::RegisterFineSite(name);     \
         (variable).Mark(ct_section_site);                                                          \
     } while (false)
 #define CT_PROFILE_TEXT(text, size)
