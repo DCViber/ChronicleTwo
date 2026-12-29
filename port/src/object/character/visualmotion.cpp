@@ -646,7 +646,7 @@ int mgCVisualMotionMDT::CreateFaceMotionPacket(u_int * /*packet*/, mgCFace *face
 
 int mgCVisualMotionMDT::CreateExtRenderInfoPacket(u_int * /*packet*/, float (*matrix)[4],
                                                   mgRENDER_INFO * /*info*/) {
-    CT_PROFILE_ZONE("Create native motion packet");
+    CT_PROFILE_FINE_ZONE("Create native motion packet");
     if (model_assets::ApplySkin(*this, matrix)) {
         return 0;
     }

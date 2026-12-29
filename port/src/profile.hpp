@@ -61,11 +61,42 @@ inline void RefreshEnabled() {
         }                               \
     } while (false)
 #define CT_PROFILE_REFRESH() ::ct::profile::RefreshEnabled()
+#define CT_PROFILE_FINE_ZONE(name) CT_PROFILE_ZONE(name)
+#define CT_PROFILE_SECTIONS(variable)
+#define CT_PROFILE_SECTION(variable, name) \
+    do {                                   \
+    } while (false)
 #else
 #include "gfx/profile.hpp"
 
+#include <optional>
+
 // Without Tracy, zones feed --perf-seconds' per-site timing report while it samples.
 #define CT_PROFILE_ZONE(name) KZ_PROFILE_SITE_ZONE(ct_profile_zone, name)
+// A zone entered many times a frame: timed only with DC2_PERF_ZONES=fine, since the clock reads cost more than
+// the work they time on slow platforms.
+#define CT_PROFILE_FINE_ZONE(name) KZ_PROFILE_SITE_FINE_ZONE(ct_profile_zone, name)
+
+namespace ct::profile {
+/** Times a long function in consecutive sections: each Mark closes the section before it. */
+class Sections {
+public:
+    void Mark(::gfx::profile::Site &site) {
+        zone_.reset();
+        zone_.emplace(site);
+    }
+
+private:
+    std::optional<::gfx::profile::Zone> zone_;
+};
+} // namespace ct::profile
+
+#define CT_PROFILE_SECTIONS(variable) ::ct::profile::Sections variable
+#define CT_PROFILE_SECTION(variable, name)                                                          \
+    do {                                                                                           \
+        static ::gfx::profile::Site &ct_section_site = ::gfx::profile::RegisterSite(name);         \
+        (variable).Mark(ct_section_site);                                                          \
+    } while (false)
 #define CT_PROFILE_TEXT(text, size)
 #define CT_PROFILE_FRAME(name)
 #define CT_PROFILE_MAIN_FRAME()

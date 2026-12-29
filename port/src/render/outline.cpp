@@ -225,7 +225,7 @@ int COutLineDraw::Draw(float scale, float alpha) {
     mgVu0FBOX draw_box{};
 
     {
-        CT_PROFILE_ZONE("Outline native draw rectangle");
+        CT_PROFILE_FINE_ZONE("Outline native draw rectangle");
         if (mgGetDrawRect(frame, &draw_box) == 0) {
             return 0;
         }

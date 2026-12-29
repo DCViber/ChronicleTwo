@@ -28,6 +28,7 @@
 #include "mg_texture.hpp"
 #include "mglib.hpp"
 #include "object.hpp"
+#include "profile.hpp"
 #include "text/bounded.hpp"
 #include "water.hpp"
 
@@ -1006,6 +1007,7 @@ int CMap::DrawSub(int direct) {
     GetNowTime();
 
     for (i = 0; i < draw_parts_num; i++, list++) {
+        CT_PROFILE_FINE_ZONE("Map part draw");
         parts = *list;
         parts->CopyFuncPointCheck(check);
 

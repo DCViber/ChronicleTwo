@@ -39,6 +39,7 @@ extern "C" void vglSetupRenderTargetScenesNum(uint8_t display_size, uint8_t fbo_
 #include <functional>
 #include <mutex>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <psp2/kernel/threadmgr.h>
 #include "platform/input_script.hpp"
@@ -406,6 +407,7 @@ static void NoteFramePresented() {
 }
 static bool                              g_worker_on = false;
 static unsigned long long                g_busy_skips = 0;
+static std::atomic<bool>                 g_exiting{false}; // VitaGlQuiesce: no more GL work
 
 static void *GlWorkerMain(void *) {
     sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_1); // 0: this thread
@@ -445,6 +447,7 @@ static void GlStartWorker() {
     if (pthread_create(&poll, nullptr, FencePoll, nullptr) != 0) std::fprintf(stderr, "gfx: no GPU timing thread\n");
 }
 static void GlEnqueue(std::function<void()> job) {
+    if (g_exiting.load()) return;
     if (!g_worker_on) {
         GlLock lock(g_gl_mutex);
         job();
@@ -469,6 +472,21 @@ static void GlDrain() {
     std::unique_lock lock(g_q_mutex);
     g_q_done.wait(lock, [] { return g_q_pending == 0; });
     g_tick_drain_us += sceKernelGetProcessTimeWide() - t0;
+}
+// Before the process ends (Kazarov's exit wrapper, through KzVitaBeforeExit): the GL thread finishes what it has
+// and gets no more, and the GPU goes idle. Exiting with a picture in flight took GXM away under it: the GL thread
+// crashed and the exit never finished. The GL lock is kept, so nothing draws afterwards.
+extern "C" void VitaGlQuiesce() {
+    if (g_exiting.exchange(true)) return;
+    // Exiting from the GL thread itself (a failure in a GL job): its own job never finishes.
+    if (g_worker_on && sceKernelGetThreadId() != g_gl_thread_id.load()) {
+        std::unique_lock lock(g_q_mutex);
+        if (!g_q_done.wait_for(lock, std::chrono::seconds(3), [] { return g_q_pending == 0; })) {
+            std::fprintf(stderr, "gfx: exit: the GL thread did not finish its work in 3 s\n");
+            return;
+        }
+    }
+    if (g_gl_mutex.try_lock()) glFinish();
 }
 // The game thread's render target (SetRenderTarget); S().target is the one being drawn into.
 static gfx::TextureHandle g_api_target = gfx::kMainTarget;
@@ -4291,8 +4309,16 @@ void BeginRecording(RecordingKind kind) {
             const uint64_t started = g_frame_start_us.load();
             gl_free = started != 0 && started + g_frame_ema_us.load() <= now + static_cast<uint64_t>(g_rec_ema_us) + 2000;
         }
-        g_tick_shown = g_ticks_since_render + 1 >= g_cadence && gl_free;
-        if (g_ticks_since_render + 1 < g_cadence) g_why_cadence++;
+        // The cadence is in 60 Hz ticks, but a tick can take far longer than 1/60 s (the dungeon, about
+        // 60 ms): a picture is due too once the cadence's time has passed, or a slow game would show one
+        // picture in g_cadence slow ticks while the GL thread waits.
+        static uint64_t last_shown_us = 0;
+        const bool      due_by_ticks = g_ticks_since_render + 1 >= g_cadence;
+        const bool      due_by_time = last_shown_us != 0 &&
+                                 now + static_cast<uint64_t>(g_rec_ema_us) >= last_shown_us + static_cast<uint64_t>(g_cadence) * 15000u;
+        const bool      due = due_by_ticks || due_by_time;
+        g_tick_shown = due && gl_free;
+        if (!due) g_why_cadence++;
         else if (!gl_free) g_why_gl++;
         // Behind the game's schedule (the last tick ended late): leave this tick's picture out, and
         // with it the work only a drawn picture needs (shadow volumes), so the logic catches up
@@ -4301,6 +4327,7 @@ void BeginRecording(RecordingKind kind) {
             g_tick_shown = false;
             g_late_skips++;
         }
+        if (g_tick_shown) last_shown_us = now;
         g_miss_hist = (g_miss_hist << 1) | (g_tick_shown ? 0u : 1u);
         g_rec_begin_us = now;
         // Monster shadow budget: when ticks keep ending late (the game falling behind), fewer

@@ -1151,19 +1151,40 @@ std::array<std::uint64_t, 512> zone_max{};
 
 void PerfLogZones(int ticks) {
 #ifndef CT_ENABLE_TRACY
+    // What one zone costs the zone around it (two clock reads and the bookkeeping): measured here, so each
+    // zone's own time can be shown without the cost of the zones inside it.
+    double zone_cost_ns = 0.0;
+    if (gfx::profile::sampling.load()) {
+        static gfx::profile::Site calibration{.name = "calibration"};
+        constexpr int             kRounds = 2000;
+        const auto                start = std::chrono::steady_clock::now();
+        for (int round = 0; round < kRounds; ++round) {
+            const gfx::profile::Zone zone(calibration);
+        }
+        zone_cost_ns = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               std::chrono::steady_clock::now() - start)
+                                               .count()) /
+                       kRounds;
+    }
+    CT_LOG_INFO(Main, "perf zone cost {:.2f} us per zone (own = self time less this per zone opened inside)",
+                zone_cost_ns / 1000.0);
     const int                               count = std::min(gfx::profile::site_count.load(), gfx::profile::kMaxSites);
     std::vector<const gfx::profile::Site *> order;
     for (int index = 0; index < count; ++index) {
         order.push_back(&gfx::profile::sites[static_cast<std::size_t>(index)]);
     }
+    const auto own_ns = [&](const gfx::profile::Site *site) {
+        return std::max(0.0, static_cast<double>(site->game_self_ns.load()) -
+                                 zone_cost_ns * static_cast<double>(site->game_children.load()));
+    };
     std::ranges::sort(order, std::greater{}, [](const gfx::profile::Site *site) { return site->game_ns.load(); });
     const double per_tick = 1.0e6 * std::max(1, ticks);
     for (const gfx::profile::Site *site : order) {
         if (site->game_count == 0 && site->other_count == 0) {
             continue;
         }
-        CT_LOG_INFO(Main, "perf zone {:8.3f} ms/tick max {:7.3f} {:8.1f} calls/tick | other {:8.3f} ms/tick | {}",
-                    static_cast<double>(site->game_ns.load()) / per_tick,
+        CT_LOG_INFO(Main, "perf zone {:8.3f} ms/tick own {:8.3f} max {:7.3f} {:8.1f} calls/tick | other {:8.3f} ms/tick | {}",
+                    static_cast<double>(site->game_ns.load()) / per_tick, own_ns(site) / per_tick,
                     static_cast<double>(zone_max[static_cast<std::size_t>(site - gfx::profile::sites.data())]) / 1.0e6,
                     static_cast<double>(site->game_count.load()) / std::max(1, ticks),
                     static_cast<double>(site->other_ns.load()) / per_tick, site->name);
@@ -1428,7 +1449,7 @@ bool DungeonStressBodySubmitted(DungeonStressBodyTag tag) {
 }
 
 void DungeonStressBodyBounds(mgCFrame *frame) {
-    CT_PROFILE_ZONE("Dungeon stress native hierarchy bounds");
+    CT_PROFILE_FINE_ZONE("Dungeon stress native hierarchy bounds");
     const int index = StressBodyIndex(stress_body);
     if (index < 0 || frame == nullptr) {
         return;
@@ -2105,7 +2126,9 @@ void GamePerfStep(int mode) {
             PerfLogMarker("start");
 #ifndef CT_ENABLE_TRACY
             const char *zones = std::getenv("DC2_PERF_ZONES");
-            gfx::profile::sampling = zones != nullptr && std::string_view(zones) == "1";
+            // 1: the coarse zones; fine: every zone, including those entered thousands of times a tick.
+            gfx::profile::sampling_fine = zones != nullptr && std::string_view(zones) == "fine";
+            gfx::profile::sampling = zones != nullptr && (std::string_view(zones) == "1" || gfx::profile::sampling_fine);
 #endif
             PerfLogScene("start", mode);
             CT_LOG_INFO(Main, "perf start: loop {} seconds {} thread {}", mode, perf.seconds,

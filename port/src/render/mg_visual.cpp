@@ -1062,7 +1062,7 @@ void SweepPeriodically() {
 
 // The batch of the groups from first up to end, keyed by first.
 std::shared_ptr<const mgVisualGroupMesh> GroupMesh(const mgFACE_GROUP *first, const mgFACE_GROUP *end) {
-    CT_PROFILE_ZONE("Resolve visual group geometry");
+    CT_PROFILE_FINE_ZONE("Resolve visual group geometry");
     // A batch checked at the current face revision is current; marking it first keeps its faces through a sweep.
     if (const auto found = GroupTable().find(first); found != GroupTable().end()) {
         GroupEntry &cached = found->second;
@@ -1687,7 +1687,7 @@ std::size_t NextGroupPacket() {
 // Both prog0 submissions. Every call goes through here, so the renderer and frame checks mgPortDrawMesh makes
 // apply to all of them.
 void SubmitRuns(const GroupDraw &group, const std::vector<RunDraw> &runs) {
-    CT_PROFILE_ZONE("Submit visual faces");
+    CT_PROFILE_FINE_ZONE("Submit visual faces");
     if (!mgPortRendererReady() || !mgPortFrameOpen()) {
         return;
     }
@@ -1814,7 +1814,7 @@ gfx::Prog0Palette &mgVisualPortCurrentPalette() {
 }
 
 int mgCVisualMDT::CreateRenderInfoPacket(u_int * /*packet*/, float (*matrix)[4], mgRENDER_INFO *info) {
-    CT_PROFILE_ZONE("Create visual render state");
+    CT_PROFILE_FINE_ZONE("Create visual render state");
     RenderRecord &record = CurrentRecord();
     record.drawn = info->attr != nullptr;
 
@@ -1964,7 +1964,7 @@ int mgCVisualMDT::CreateRenderInfoPacket(u_int * /*packet*/, float (*matrix)[4],
 }
 
 uptr mgCVisualMDT::CreatePacket(mgCDrawManager * /*manager*/) {
-    CT_PROFILE_ZONE("Create visual packet");
+    CT_PROFILE_FINE_ZONE("Create visual packet");
     for (mgFACE_GROUP *group = face_group; group != nullptr; group = group->next) {
         for (mgCFace *face = group->face; face != nullptr; face = face->next) {
             CreateFacePacket(nullptr, face);
@@ -1978,7 +1978,7 @@ uptr mgCVisualFixMDT::CreatePacket(mgCDrawManager * /*manager*/) {
 }
 
 int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_manager) {
-    CT_PROFILE_ZONE("Draw visual");
+    CT_PROFILE_FINE_ZONE("Draw visual");
     if (draw_manager == nullptr) {
         draw_manager = &mgDrawManager;
     }
@@ -2017,13 +2017,37 @@ int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_mana
 
     for (mgFACE_GROUP *group = face_group, *end = nullptr; group != nullptr; group = end) {
         // Consecutive groups with one material and microprogram draw identically, so they batch together.
+        CT_PROFILE_FINE_ZONE("Draw visual group");
         end = group->next;
         while (end != nullptr && end->material == group->material && end->vu_program == group->vu_program) {
             end = end->next;
         }
         mgMaterial         *mat = material + group->material;
+
+        // A deferred group is built straight into its pooled packet, and a direct one into storage kept
+        // between calls: a GroupDraw is about 3 KB, too much to build and copy for every group.
+        u_long128   *packet = nullptr;
+        std::size_t  index = 0;
+        GroupPacket *deferred = nullptr;
+        if (tag == nullptr) {
+            if (draw_manager->data_memory->lock != 0 ||
+                dc2::memory::RemainingBytes(*draw_manager->data_memory).size() <= sizeof(u_long128)) {
+                break;
+            }
+            packet = draw_manager->data_memory->Alloc(1);
+            if (packet == nullptr) {
+                break;
+            }
+            index = NextGroupPacket();
+            deferred = &GroupPackets().packets[index];
+        }
+        static GroupDraw            direct_draw;
+        static std::vector<RunDraw> direct_runs;
+        GroupDraw                  &draw = deferred != nullptr ? deferred->draw : direct_draw;
+        std::vector<RunDraw>       &runs = deferred != nullptr ? deferred->runs : direct_runs;
+
         gfx::TextureBinding binding = [&] {
-            CT_PROFILE_ZONE("Resolve visual texture binding");
+            CT_PROFILE_FINE_ZONE("Resolve visual texture binding");
             return mgPortBinding(mat->texture);
         }();
         // Set each material's CLAMP so a draw does not inherit another material's wrap mode.
@@ -2032,11 +2056,12 @@ int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_mana
             binding.wrap_v = mgPortWrapV(mat->texture->clamp_bits);
         }
 
-        GroupDraw draw;
         draw.mesh = record.mesh;
         draw.prog0 = record.prog0;
         if ((record.prog0.flags & gfx::kProg0Skinned) != 0) {
             draw.palette = record.palette;
+        } else {
+            draw.palette.reset();
         }
         std::memcpy(draw.prog0.diffuse, mat->diffuse, sizeof draw.prog0.diffuse);
         std::memcpy(draw.prog0.specular, mat->unk_10, sizeof draw.prog0.specular);
@@ -2046,6 +2071,11 @@ int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_mana
         draw.state.cull = gfx::Prog0CullMode(draw.prog0);
         draw.object = object;
         draw.body = dc2::debug::DungeonStressCurrentBody();
+        draw.body_mapping = {};
+        draw.body_extent = {};
+        draw.body_outline = gfx::kNullTexture;
+        draw.body_texture_scale = 1;
+        draw.source_group = nullptr;
         if (draw.body.generation != 0) {
             CT_PROFILE_ZONE("Dungeon stress body snapshot");
             draw.body_mapping = gfx::GetLogicalMapping(gfx::kMainTarget);
@@ -2066,10 +2096,8 @@ int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_mana
             }
         }
 
-        static std::vector<RunDraw> runs;
         runs.clear();
-        std::shared_ptr<const mgVisualGroupMesh> geometry;
-        geometry = GroupMesh(group, end);
+        std::shared_ptr<const mgVisualGroupMesh> geometry = GroupMesh(group, end);
         if (geometry) {
             runs.reserve(geometry->runs.size());
             for (const mgVisualGroupRun &run : geometry->runs) {
@@ -2078,30 +2106,20 @@ int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_mana
             }
         }
 
-        if (tag != nullptr) {
+        if (deferred == nullptr) {
             SubmitRuns(draw, runs);
             continue;
         }
 
-        if (draw_manager->data_memory->lock != 0 ||
-            dc2::memory::RemainingBytes(*draw_manager->data_memory).size() <= sizeof(u_long128)) {
-            break;
-        }
-        u_long128 *packet = draw_manager->data_memory->Alloc(1);
-        if (packet == nullptr) {
-            break;
-        }
-
-        const std::size_t index = NextGroupPacket();
-        GroupPacket      &group_packet = GroupPackets().packets[index];
-        group_packet.draw = draw;
-        group_packet.runs.assign(runs.begin(), runs.end());
-        const std::uint64_t epoch = GroupPackets().epoch;
-        mgPortSetPacketDraw(packet, [index, epoch] {
+        // Eight bytes of capture, so std::function keeps the closure inline instead of allocating it (here
+        // and again when the packet draw is fetched to run). The epoch's low half is enough to tell epochs apart.
+        const auto index32 = static_cast<std::uint32_t>(index);
+        const auto epoch32 = static_cast<std::uint32_t>(GroupPackets().epoch);
+        mgPortSetPacketDraw(packet, [index32, epoch32] {
             // Registered draws are cleared with the epoch, so a matching epoch still owns this packet.
-            if (GroupPackets().epoch == epoch) {
-                const GroupPacket &deferred = GroupPackets().packets[index];
-                SubmitRuns(deferred.draw, deferred.runs);
+            if (static_cast<std::uint32_t>(GroupPackets().epoch) == epoch32) {
+                const GroupPacket &pending = GroupPackets().packets[index32];
+                SubmitRuns(pending.draw, pending.runs);
             }
         });
 

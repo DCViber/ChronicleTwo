@@ -1159,6 +1159,8 @@ int LoopDungeonMain() {
 
 void DngMainDraw() {
     CT_PROFILE_ZONE("Dungeon draw recording");
+    CT_PROFILE_SECTIONS(sections);
+    CT_PROFILE_SECTION(sections, "Dungeon draw: camera and lights");
     mgCTextureManager *tex_man = &mgTexManager;
     SV_CONFIG_OPTION  *config = {};
     sceVu0FVECTOR      cam_pos;
@@ -1231,10 +1233,12 @@ void DngMainDraw() {
     }
 
     if (!(BattleAreaScene->pause_flag & DNG_PAUSE_SKY_DRAW)) {
+        CT_PROFILE_SECTION(sections, "Dungeon draw: sky");
         DngMainScene->DrawSky(0);
     }
 
     if (auto *floor_map = dc2::dungeon::MainMap().Get(); floor_map != nullptr && !(BattleAreaScene->pause_flag & DNG_PAUSE_MAP_DRAW)) {
+        CT_PROFILE_SECTION(sections, "Dungeon draw: map setup");
         S51Thunder(DngMainScene);
         BuffWorkData.stReset();
         int list[68];
@@ -1247,7 +1251,9 @@ void DngMainDraw() {
         list[15] = -1;
         mgBeginDraw(&BuffWorkData, list, nullptr);
         MainChara__2->GetPosition(view);
+        CT_PROFILE_SECTION(sections, "Dungeon draw: map pre-draw");
         floor_map->PreDraw(view);
+        CT_PROFILE_SECTION(sections, "Dungeon draw: map draw");
         floor_map->Draw();
         mgCTexture *water = tex_man->GetTexture("water", -1);
         int         water_block = -1;
@@ -1257,6 +1263,7 @@ void DngMainDraw() {
             WaveTable.GetEffect();
         }
 
+        CT_PROFILE_SECTION(sections, "Dungeon draw: map flush, first groups");
         mgPreEndDraw(nullptr);
         int g = {};
         int b = {};
@@ -1284,8 +1291,10 @@ void DngMainDraw() {
         mgSetPkTextureRepeat(0);
     }
 
+    CT_PROFILE_SECTION(sections, "Dungeon draw: event first draw");
     EdEventFirstDraw();
     tex_man->ReloadTexture(100, (sceVif1Packet *) nullptr);
+    CT_PROFILE_SECTION(sections, "Dungeon draw: Max and event shadows");
     mgBeginDrawShadow(TEX_ShadowTexture, nullptr);
     {
         sceVu0FMATRIX ld;
@@ -1344,10 +1353,13 @@ void DngMainDraw() {
     }
 
     if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MONSTER_DRAW)) {
+        CT_PROFILE_SECTION(sections, "Dungeon draw: monster shadows");
         ActiveMonster->DrawShadowActMonster();
     }
 
+    CT_PROFILE_SECTION(sections, "Dungeon draw: chest shadows");
     TreasureBoxMan->DrawShadow(cam_pos);
+    CT_PROFILE_SECTION(sections, "Dungeon draw: shadow flush");
     mgEndDrawShadow(TEX_ShadowTexture, nullptr);
     {
         int           old = mgActiveLighting(1, 1);
@@ -1362,12 +1374,15 @@ void DngMainDraw() {
         mgSetAmbient(amb);
         tex_man->ReloadTexture(TreasureBoxMan->tex_block, (sceVif1Packet *) nullptr);
         camera->GetPos(cam_pos);
+        CT_PROFILE_SECTION(sections, "Dungeon draw: chests");
         TreasureBoxMan->Draw(cam_pos);
 
         if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MONSTER_DRAW)) {
+            CT_PROFILE_SECTION(sections, "Dungeon draw: monsters");
             ActiveMonster->DrawActMonster();
         }
 
+        CT_PROFILE_SECTION(sections, "Dungeon draw: Max and event characters");
         if (DngMainScene->CheckDrawChara(0)) {
             if (auto *floor_map = dc2::dungeon::MainMap().Get(); floor_map != nullptr) {
                 int        num = 0;
@@ -1401,6 +1416,7 @@ void DngMainDraw() {
     }
 
     if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MAP_DRAW)) {
+        CT_PROFILE_SECTION(sections, "Dungeon draw: depth of field");
         mgTexManager.ReloadTexture(100, (sceVif1Packet *) nullptr);
         mgCTexture *work = TEX_ShadowTexture;
 
@@ -1417,6 +1433,7 @@ void DngMainDraw() {
 
     if (!(BattleAreaScene->pause_flag & DNG_PAUSE_SKY_DRAW)) {
         tex_man->ReloadTexture(100, (sceVif1Packet *) nullptr);
+        CT_PROFILE_SECTION(sections, "Dungeon draw: lens flare");
         DngMainScene->DrawLensFlare(100, "work", "work2");
     }
 
@@ -1425,6 +1442,7 @@ void DngMainDraw() {
     sceVu0FVECTOR chara_pos;
 
     MainChara__2->GetPosition(chara_pos);
+    CT_PROFILE_SECTION(sections, "Dungeon draw: circles, stones, pickups");
     RandomCircle.Draw(chara_pos);
     tex_man->ReloadTexture(0xAD, (sceVif1Packet *) nullptr);
     GeoStone.GeoDraw(chara_pos);
@@ -1447,6 +1465,7 @@ void DngMainDraw() {
         }
     }
 
+    CT_PROFILE_SECTION(sections, "Dungeon draw: invisible monsters");
     ActiveMonster->DrawInvisibleMonster();
 
     if (auto *floor_map = dc2::dungeon::MainMap().Get(); floor_map != nullptr && !(BattleAreaScene->pause_flag & DNG_PAUSE_MAP_DRAW)) {
@@ -1455,6 +1474,7 @@ void DngMainDraw() {
         int block = {};
         int num = {};
 
+        CT_PROFILE_SECTION(sections, "Dungeon draw: map flush, late groups");
         for (g = 6; g < 16; g++) {
             int blocks[128];
 
@@ -1471,10 +1491,12 @@ void DngMainDraw() {
         mgCTexture *work_tex = tex_man->GetTexture("water_work", 0x59);
         mgCTexture *ref_tex = tex_man->GetTexture("ref", 0x59);
 
+        CT_PROFILE_SECTION(sections, "Dungeon draw: water");
         floor_map->DrawWater(DngMainScene->GetCamera(DngMainScene->active_camera), work_tex, ref_tex);
     }
 
     if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MAP_DRAW)) {
+        CT_PROFILE_SECTION(sections, "Dungeon draw: scene effects");
         DngMainScene->DrawEffect(0x4B);
     }
 
@@ -1504,10 +1526,13 @@ void DngMainDraw() {
         mgActiveLighting(old, 0);
     }
     tex_man->ReloadTexture(0x49, (sceVif1Packet *) nullptr);
+    CT_PROFILE_SECTION(sections, "Dungeon draw: map and healing effects");
     map_effect.Draw(&MainCamera);
     HealingEffectMan.Draw(&MainCamera);
+CT_PROFILE_SECTION(sections, "Dungeon draw: battle FX");
     BattleFX.Draw();
 
+CT_PROFILE_SECTION(sections, "Dungeon draw: weapon effects, sparkles");
     for (int e = 0; e < DNG_WEAPON_EFFECT_NUM; e++) {
         wep_effect[e].Step();
         wep_effect[e].Draw();
@@ -1520,6 +1545,7 @@ void DngMainDraw() {
     LaserGun.Draw();
     tex_man->ReloadTexture(0x6B, (sceVif1Packet *) nullptr);
 
+CT_PROFILE_SECTION(sections, "Dungeon draw: element effects, Max effects");
     for (int e = 0; e < DNG_ELEMENT_EFFECT_NUM; e++) {
         Sparc_fx[e].Draw();
         thunder[e].Draw();
@@ -1544,8 +1570,10 @@ void DngMainDraw() {
         }
     }
 
+    CT_PROFILE_SECTION(sections, "Dungeon draw: monster effect scripts");
     ActiveMonster->DrawEffectScript();
 
+CT_PROFILE_SECTION(sections, "Dungeon draw: rain, sub-games, sphida");
     if (BattleAreaScene->weather == DNG_WEATHER_RAIN) {
         CPreSprite prim;
 
@@ -1593,6 +1621,7 @@ void DngMainDraw() {
 
     if (show && debag_param && !(BattleAreaScene->pause_flag & DNG_PAUSE_MONSTER_DRAW)) {
         tex_man->ReloadTexture(0x48, (sceVif1Packet *) nullptr);
+CT_PROFILE_SECTION(sections, "Dungeon draw: lock-on and red marks");
         LockOnModel.Draw();
     }
 
@@ -1604,6 +1633,7 @@ void DngMainDraw() {
     RedMarkModel->Draw();
 
     if (show && debag_param) {
+CT_PROFILE_SECTION(sections, "Dungeon draw: life gauges and damage numbers");
         DngMainScene->DrawExclamationMark(RedMarkModel->frame);
 
         if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MONSTER_DRAW)) {
@@ -1623,10 +1653,12 @@ void DngMainDraw() {
     }
 
     if (!NowTakePhoto()) {
+CT_PROFILE_SECTION(sections, "Dungeon draw: status board");
         DrawStatusBord();
     }
 
     if (show && debag_param) {
+CT_PROFILE_SECTION(sections, "Dungeon draw: warning gauge and minimap");
         WarningGage2.Draw();
 
         if (!BattleAreaScene->script.running && !(BattleAreaScene->pause_flag & DNG_PAUSE_MINIMAP) && config->map != SV_CONFIG_MAP_OFF) {
@@ -1669,6 +1701,7 @@ void DngMainDraw() {
         }
     }
 
+CT_PROFILE_SECTION(sections, "Dungeon draw: event draw and rest");
     for (int c = 0; c < COLPRIM_MAX; c++) {
         ColPrimMan.prim[c].DebugDraw();
     }
@@ -1765,6 +1798,8 @@ void DngMainDraw() {
 
 void DngStep() {
     CT_PROFILE_ZONE("Dungeon update");
+    CT_PROFILE_SECTIONS(sections);
+    CT_PROFILE_SECTION(sections, "Dungeon update: start, sounds, wind");
     SV_CONFIG_OPTION *config = &DngSaveData->config;
     DNG_BATTLE_AREA  *area = {};
     sceVu0FVECTOR     wind;
@@ -1809,6 +1844,7 @@ void DngStep() {
     if (!(BattleAreaScene->pause_flag & DNG_PAUSE_PLAYER_STEP)) {
         sceVu0FVECTOR foot;
 
+CT_PROFILE_SECTION(sections, "Dungeon update: Max step");
         MainChara__2->SetWind(power, wind);
 
         if (MainChara__2->GetEntryObjectPos(1, foot)) {
@@ -1866,6 +1902,7 @@ void DngStep() {
         }
     }
 
+CT_PROFILE_SECTION(sections, "Dungeon update: Max effects, sub-games, pots");
     MainChara__2->StepEffect();
 
     if (DngUserData->active_chr_no == USER_CHARA_ROBO) {
@@ -1968,9 +2005,11 @@ void DngStep() {
     BTsubo2.Step();
     sceVu0FVECTOR player;
     MainChara__2->GetPosition(player);
+CT_PROFILE_SECTION(sections, "Dungeon update: map navigation");
     AutoMapGen.UpdateNaviMap(player, 4);
 
     if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MONSTER_AI)) {
+CT_PROFILE_SECTION(sections, "Dungeon update: monster AI");
         ActiveMonster->ThinkHost();
     }
 
@@ -1978,6 +2017,7 @@ void DngStep() {
         return;
     }
 
+CT_PROFILE_SECTION(sections, "Dungeon update: monster splashes");
     static int water_cnt2 = 0;
     water_cnt2++;
 
@@ -2010,6 +2050,7 @@ void DngStep() {
     }
 
     if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MONSTER_AI)) {
+CT_PROFILE_SECTION(sections, "Dungeon update: monster effect scripts");
         ActiveMonster->StepEffectScript();
     }
 
@@ -2017,9 +2058,11 @@ void DngStep() {
         FxScriptMan->PauseFromLevel(3, 3);
     }
 
+CT_PROFILE_SECTION(sections, "Dungeon update: effect scripts");
     FxScriptMan->Step();
     FxScriptMan->PauseFromLevel(3, 0);
 
+CT_PROFILE_SECTION(sections, "Dungeon update: event characters");
     for (i = 0; i < DNG_CHARA_EVENT_NUM; i++) {
         if (DngMainScene->CheckDrawChara(i + DNG_CHARA_SLOT_EVENT) || DngMainScene->CheckDrawCharaShadow(i + DNG_CHARA_SLOT_EVENT)) {
             CCharacter2 *chara = DngMainScene->GetCharacter(i + DNG_CHARA_SLOT_EVENT);
@@ -2039,6 +2082,7 @@ void DngStep() {
         }
     }
 
+CT_PROFILE_SECTION(sections, "Dungeon update: collision prims");
     ColPrimMan.Step();
 
     if (!(BattleAreaScene->pause_flag & DNG_PAUSE_PLAYER_STATUS)) {
@@ -2049,6 +2093,7 @@ void DngStep() {
         }
     }
 
+CT_PROFILE_SECTION(sections, "Dungeon update: damage, weapons, scores");
     ActiveMonster->CheckDamage();
     SwordLuminous.Step();
     LevelupInfo.Step();
@@ -2064,6 +2109,7 @@ void DngStep() {
         DamageScoreMons[d].Step();
     }
 
+CT_PROFILE_SECTION(sections, "Dungeon update: map and battle effects");
     map_effect.Step(&MainCamera);
     BattleFX.Step();
 
@@ -2104,6 +2150,7 @@ void DngStep() {
         AutoMapGen.Step();
     }
 
+CT_PROFILE_SECTION(sections, "Dungeon update: circles, stones, help, sound, rest");
     RandomCircle.Step();
     GeoStone.GeoStep();
     StepHelpMes();

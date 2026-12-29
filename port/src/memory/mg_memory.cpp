@@ -1260,7 +1260,7 @@ enum class Contents {
 };
 
 u_long128 *AllocQuadwords(mgCMemory &memory, int size, Contents contents = Contents::Released) {
-    CT_PROFILE_ZONE("Allocate native packet quadwords");
+    CT_PROFILE_FINE_ZONE("Allocate native packet quadwords");
     if (memory.lock != 0 || size <= 0 || memory.stack == nullptr || memory.stack_size <= 0 ||
         memory.stack_used < 0 || memory.stack_used > memory.stack_size || !dc2::memory::ArenaStorageLive(memory)) {
         static int refused = 0;
