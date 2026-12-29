@@ -736,6 +736,10 @@ int CMap::GetBBox(mgVu0FBOX *out_box) {
     return bbox_valid;
 }
 
+// Set by the dungeon draw for its floor map: parts wholly farther from the camera than this are not drawn (0: all).
+float              g_map_cull_distance = 0.0f;
+unsigned long long g_map_culled_parts = 0;
+
 int CMap::PreDraw(float *view_pos) {
     CMapParts          *parts = {};
     MapDrawOffRect     *rect = {};
@@ -774,6 +778,26 @@ int CMap::PreDraw(float *view_pos) {
             parts->in_screen = parts->InsideScreen(occlusion, occlusion_num);
         } else {
             parts->in_screen = parts->InsideScreen();
+        }
+
+        if (parts->in_screen != 0 && g_map_cull_distance > 0.0f && parts->bound_valid) {
+            // Wholly past the distance (the fog's far end, where it hides everything): left out.
+            sceVu0FMATRIX matrix;
+            parts->GetLWMatrix(matrix);
+            mgMulMatrix(matrix, mgRenderInfo.view, matrix);
+            sceVu0FVECTOR centre = {parts->bound_sphere[0], parts->bound_sphere[1], parts->bound_sphere[2], 1.0f};
+            sceVu0ApplyMatrix(centre, matrix, centre);
+            // The sphere's radius in view space: the largest axis scale of the matrix.
+            float scale = 0.0f;
+            for (int axis = 0; axis < 3; axis++) {
+                scale = std::max(scale, std::sqrt(matrix[axis][0] * matrix[axis][0] + matrix[axis][1] * matrix[axis][1] +
+                                                  matrix[axis][2] * matrix[axis][2]));
+            }
+            const float distance = std::sqrt(centre[0] * centre[0] + centre[1] * centre[1] + centre[2] * centre[2]);
+            if (distance - parts->bound_sphere[3] * scale > g_map_cull_distance) {
+                parts->in_screen = 0;
+                g_map_culled_parts++;
+            }
         }
 
         if (parts->in_screen != 0) {

@@ -539,7 +539,9 @@ struct LivenessStats {
 LivenessStats CurrentLivenessStats();
 } // namespace dc2::memory
 static unsigned long long g_hoisted = 0;
-static unsigned long long g_hidden_sampled = 0; // DC2_PERF_ZONES=hidden: hidden ticks timed
+static unsigned long long g_hidden_sampled = 0;
+extern unsigned long long g_map_culled_parts;
+extern unsigned long long g_visual_deferred_animated; // mg_visual.cpp // map.cpp: parts left out past the fog // DC2_PERF_ZONES=hidden: hidden ticks timed
 static unsigned long long g_rec_meshes = 0, g_rec_shared[3] = {}; // mesh commands recorded; constants shared (mc, p0, bones)
 static unsigned long long g_outline_groups = 0, g_outline_merged = 0; // outlined characters; those drawn with the one before
 // The character outline image and copies of it, so that overlapping outlined pieces can each have one while their
@@ -1107,6 +1109,18 @@ void PresentImage(VglTexture *image) {
         g_draws_discard = g_draws_plain = 0;
         if (Diag()) std::fprintf(stderr, "prof:   outlined characters a present %.1f, drawn with the one before %.1f; mesh commands recorded %llu, sharing the last one's matrices %llu, lighting %llu, bones %llu\n", g_outline_groups / 300.0, g_outline_merged / 300.0, g_rec_meshes, g_rec_shared[0], g_rec_shared[1], g_rec_shared[2]);
         g_rec_meshes = g_rec_shared[0] = g_rec_shared[1] = g_rec_shared[2] = 0;
+        {
+            static unsigned long long last_culled = 0;
+            if (Diag() && g_map_culled_parts != last_culled) {
+                std::fprintf(stderr, "prof:   map parts left out past the fog %.1f a tick\n", (g_map_culled_parts - last_culled) / 300.0);
+                last_culled = g_map_culled_parts;
+            }
+            static unsigned long long last_animated = 0;
+            if (Diag() && g_visual_deferred_animated != last_animated) {
+                std::fprintf(stderr, "prof:   direct map groups with animated textures sent by packet %.1f a tick\n", (g_visual_deferred_animated - last_animated) / 300.0);
+                last_animated = g_visual_deferred_animated;
+            }
+        }
         if (g_hidden_sampled != 0) std::fprintf(stderr, "prof:   ticks timed so far %llu\n", g_hidden_sampled);
         {
             static dc2::memory::LivenessStats last{};

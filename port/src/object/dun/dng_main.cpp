@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <memory>
 #include <string>
 
@@ -1163,6 +1164,8 @@ bool VitaSkipHiddenDraws();
 }
 #endif
 
+extern float g_map_cull_distance; // map.cpp
+
 namespace {
 // The Vita leaves some ticks' pictures out to keep game time; those ticks skip the drawing that only makes the
 // picture (the steps inside the draw code still run).
@@ -1170,6 +1173,30 @@ bool HiddenTick() {
 #ifdef __vita__
     return gfx::VitaSkipHiddenDraws();
 #else
+    return false;
+#endif
+}
+// DC_VITA_TEST_SKIP (a speed test, not for play): leaves whole kinds of drawing out, comma separated: map, chars
+// (Max, event characters, monsters), hud, effects.
+enum TestSkip : unsigned { kSkipMap = 1, kSkipChars = 2, kSkipHud = 4, kSkipEffects = 8 };
+bool TestSkipped(unsigned what) {
+#ifdef __vita__
+    static const unsigned mask = [] {
+        const char *v = std::getenv("DC_VITA_TEST_SKIP");
+        if (v == nullptr) {
+            return 0u;
+        }
+        const std::string_view list(v);
+        unsigned               m = 0;
+        m |= list.find("map") != std::string_view::npos ? kSkipMap : 0u;
+        m |= list.find("chars") != std::string_view::npos ? kSkipChars : 0u;
+        m |= list.find("hud") != std::string_view::npos ? kSkipHud : 0u;
+        m |= list.find("effects") != std::string_view::npos ? kSkipEffects : 0u;
+        return m;
+    }();
+    return (mask & what) != 0;
+#else
+    (void) what;
     return false;
 #endif
 }
@@ -1231,10 +1258,42 @@ void DngMainDraw() {
         if (info != nullptr) {
             mgFogEnable(info->fog_enable);
 
+            g_map_cull_distance = 0.0f;
             if (info->fog_enable) {
+#ifdef __vita__
+                // DC_VITA_DRAW_DIST: the fog (and so how far the map is drawn) at this fraction of its distance.
+                static const float draw_dist = [] {
+                    const char *v = std::getenv("DC_VITA_DRAW_DIST");
+                    const float f = v != nullptr ? static_cast<float>(std::atof(v)) : 1.0f;
+                    return f > 0.1f && f <= 1.0f ? f : 1.0f;
+                }();
+                info->fog.near_dist *= draw_dist;
+                info->fog.far_dist *= draw_dist;
+#endif
                 mgSetFogParam(info->fog.near_dist, info->fog.far_dist, info->fog.r, info->fog.g, info->fog.b,
                               info->fog.far_value, info->fog.near_value);
+                // The fog hides everything past its far end when it reaches no fog value there and has the background's
+                // colour: map parts wholly past it need not be drawn.
+#ifdef __vita__
+                if (info->fog.far_value <= 0.5f && info->fog.near_dist < info->fog.far_dist &&
+                    std::fabs(info->bg_color[0] - info->fog.r) < 1.5f && std::fabs(info->bg_color[1] - info->fog.g) < 1.5f &&
+                    std::fabs(info->bg_color[2] - info->fog.b) < 1.5f) {
+                    g_map_cull_distance = info->fog.far_dist;
+                }
+#endif
             }
+#ifdef __vita__
+            {
+                static float last[4] = {};
+                const float  now[4] = {info->fog.near_dist, info->fog.far_dist, info->fog.far_value, info->fog.near_value};
+                if (std::memcmp(last, now, sizeof now) != 0) {
+                    std::memcpy(last, now, sizeof now);
+                    std::fprintf(stderr, "fog: on %d near %.0f far %.0f values far %.1f near %.1f colour %d %d %d, background %.0f %.0f %.0f\n",
+                                 info->fog_enable, now[0], now[1], now[2], now[3], info->fog.r, info->fog.g, info->fog.b,
+                                 info->bg_color[0], info->bg_color[1], info->bg_color[2]);
+                }
+            }
+#endif
 
             mgSetLight(info->light_dir, info->light_color);
             mgSetAmbient(info->ambient);
@@ -1272,9 +1331,25 @@ void DngMainDraw() {
         MainChara__2->GetPosition(view);
         CT_PROFILE_SECTION(sections, "Dungeon draw: map pre-draw");
         floor_map->PreDraw(view);
+        g_map_cull_distance = 0.0f;
         CT_PROFILE_SECTION(sections, "Dungeon draw: map draw");
-        if (!hidden) {
+        if (!hidden && !TestSkipped(kSkipMap)) {
+#ifdef __vita__
+            // The map's pieces go straight to the renderer, as the characters' do, instead of through packets sorted
+            // by texture block: about 7 ms a picture (DC_VITA_MAP_DIRECT=0: by packet). Pieces whose texture animates
+            // still go by packet (see g_visual_defer_animated).
+            static const bool map_direct = [] { const char *v = std::getenv("DC_VITA_MAP_DIRECT"); return v == nullptr || v[0] != '0'; }();
+            if (map_direct) {
+                extern bool g_visual_defer_animated; // mg_visual.cpp
+                g_visual_defer_animated = true;
+                floor_map->DrawDirect();
+                g_visual_defer_animated = false;
+            } else {
+                floor_map->Draw();
+            }
+#else
             floor_map->Draw();
+#endif
         }
         mgCTexture *water = tex_man->GetTexture("water", -1);
         int         water_block = -1;
@@ -1312,6 +1387,7 @@ void DngMainDraw() {
         mgSetPkTextureRepeat(0);
     }
 
+    g_map_cull_distance = 0.0f; // the floor map's alone
     CT_PROFILE_SECTION(sections, "Dungeon draw: event first draw");
     EdEventFirstDraw();
     tex_man->ReloadTexture(100, (sceVif1Packet *) nullptr);
@@ -1406,13 +1482,13 @@ void DngMainDraw() {
             TreasureBoxMan->Draw(cam_pos);
         }
 
-        if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MONSTER_DRAW)) {
+        if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MONSTER_DRAW) && !TestSkipped(kSkipChars)) {
             CT_PROFILE_SECTION(sections, "Dungeon draw: monsters");
             ActiveMonster->DrawActMonster();
         }
 
         CT_PROFILE_SECTION(sections, "Dungeon draw: Max and event characters");
-        if (DngMainScene->CheckDrawChara(0)) {
+        if (DngMainScene->CheckDrawChara(0) && !TestSkipped(kSkipChars)) {
             if (auto *floor_map = dc2::dungeon::MainMap().Get(); floor_map != nullptr) {
                 int        num = 0;
                 CFuncPoint points[2];
@@ -1526,7 +1602,7 @@ void DngMainDraw() {
         }
     }
 
-    if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MAP_DRAW)) {
+    if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MAP_DRAW) && !TestSkipped(kSkipEffects)) {
         CT_PROFILE_SECTION(sections, "Dungeon draw: scene effects");
         DngMainScene->DrawEffect(0x4B);
     }
@@ -1558,15 +1634,17 @@ void DngMainDraw() {
     }
     tex_man->ReloadTexture(0x49, (sceVif1Packet *) nullptr);
     CT_PROFILE_SECTION(sections, "Dungeon draw: map and healing effects");
-    map_effect.Draw(&MainCamera);
-    HealingEffectMan.Draw(&MainCamera);
-CT_PROFILE_SECTION(sections, "Dungeon draw: battle FX");
-    BattleFX.Draw();
+    if (!TestSkipped(kSkipEffects)) {
+        map_effect.Draw(&MainCamera);
+        HealingEffectMan.Draw(&MainCamera);
+        CT_PROFILE_SECTION(sections, "Dungeon draw: battle FX");
+        BattleFX.Draw();
+    }
 
 CT_PROFILE_SECTION(sections, "Dungeon draw: weapon effects, sparkles");
     for (int e = 0; e < DNG_WEAPON_EFFECT_NUM; e++) {
         wep_effect[e].Step();
-        if (!hidden) {
+        if (!hidden && !TestSkipped(kSkipEffects)) {
             wep_effect[e].Draw();
         }
     }
@@ -1665,7 +1743,7 @@ CT_PROFILE_SECTION(sections, "Dungeon draw: lock-on and red marks");
     tex_man->ReloadTexture(0x48, (sceVif1Packet *) nullptr);
     RedMarkModel->Draw();
 
-    if (show && debag_param) {
+    if (show && debag_param && !TestSkipped(kSkipHud)) {
 CT_PROFILE_SECTION(sections, "Dungeon draw: life gauges and damage numbers");
         DngMainScene->DrawExclamationMark(RedMarkModel->frame);
 
@@ -1685,7 +1763,7 @@ CT_PROFILE_SECTION(sections, "Dungeon draw: life gauges and damage numbers");
         LevelupInfo.Draw();
     }
 
-    if (!NowTakePhoto()) {
+    if (!NowTakePhoto() && !TestSkipped(kSkipHud)) {
 CT_PROFILE_SECTION(sections, "Dungeon draw: status board");
         DrawStatusBord();
     }
@@ -1694,7 +1772,7 @@ CT_PROFILE_SECTION(sections, "Dungeon draw: status board");
 CT_PROFILE_SECTION(sections, "Dungeon draw: warning gauge and minimap");
         WarningGage2.Draw();
 
-        if (!BattleAreaScene->script.running && !(BattleAreaScene->pause_flag & DNG_PAUSE_MINIMAP) && config->map != SV_CONFIG_MAP_OFF && !hidden) {
+        if (!BattleAreaScene->script.running && !(BattleAreaScene->pause_flag & DNG_PAUSE_MINIMAP) && config->map != SV_CONFIG_MAP_OFF && !hidden && !TestSkipped(kSkipHud)) {
             tex_man->ReloadTexture(0x66, (sceVif1Packet *) nullptr);
             sceVu0FVECTOR pos;
 

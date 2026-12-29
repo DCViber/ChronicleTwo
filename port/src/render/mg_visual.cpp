@@ -1988,6 +1988,9 @@ uptr mgCVisualFixMDT::CreatePacket(mgCDrawManager * /*manager*/) {
     return 0;
 }
 
+bool               g_visual_defer_animated = false;
+unsigned long long g_visual_deferred_animated = 0; // groups that went by packet for that
+
 int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_manager) {
     CT_PROFILE_FINE_ZONE("Draw visual");
 #ifdef __vita__
@@ -2019,17 +2022,21 @@ int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_mana
     }
 
     u_long128 *common = nullptr;
-    if (tag == nullptr) {
+    const auto make_common = [&] {
         if (draw_manager->data_memory == nullptr || draw_manager->data_memory->lock != 0 ||
             dc2::memory::RemainingBytes(*draw_manager->data_memory).size() <= sizeof(u_long128)) {
-            return 0;
+            return false;
         }
         common = draw_manager->data_memory->Alloc(1);
         if (common == nullptr) {
-            return 0;
+            return false;
         }
         // This common packet is empty; its reused address may still hold an earlier face draw.
         mgPortClearPacketDraw(common);
+        return true;
+    };
+    if (tag == nullptr && !make_common()) {
+        return 0;
     }
 
     for (mgFACE_GROUP *group = face_group, *end = nullptr; group != nullptr; group = end) {
@@ -2049,7 +2056,18 @@ int mgCVisualMDT::Draw(u_int *tag, float (*matrix)[4], mgCDrawManager *draw_mana
         u_long128   *packet = nullptr;
         std::size_t  index = 0;
         GroupPacket *deferred = nullptr;
-        if (tag == nullptr) {
+        // A direct draw of a group whose texture block animates still goes by packet: the block's reload, just
+        // before its packets are drawn, puts the animation's current frame in place.
+        const bool defer = tag == nullptr || (g_visual_defer_animated && mat->texture != nullptr && texture_manager != nullptr &&
+                                              mat->texture->block >= 0 && mat->texture->block < texture_manager->block_max &&
+                                              texture_manager->blocks[mat->texture->block].anime != nullptr);
+        if (defer && common == nullptr && !make_common()) {
+            break;
+        }
+        if (defer && tag != nullptr) {
+            g_visual_deferred_animated++;
+        }
+        if (defer) {
             if (draw_manager->data_memory->lock != 0 ||
                 dc2::memory::RemainingBytes(*draw_manager->data_memory).size() <= sizeof(u_long128)) {
                 break;
