@@ -589,6 +589,12 @@ float CCharacter2::GetCameraDist() {
     return mgDistLinePoint(camera_position, position, head_position, closest_position);
 }
 
+#ifdef __vita__
+namespace gfx {
+bool VitaSkipHiddenDraws();
+}
+#endif
+
 int CCharacter2::DrawDirect() {
     float world_pos[4];
     std::memmove(world_pos, position, sizeof world_pos);
@@ -626,6 +632,13 @@ int CCharacter2::DrawDirect() {
         CObjectFrame::frame->SetScale(scale);
         CObjectFrame::frame->GetWorldPosition0(world_pos);
     }
+
+#ifdef __vita__
+    // A tick whose picture is left out: the frame now holds the character's place for the logic; nothing to draw.
+    if (gfx::VitaSkipHiddenDraws()) {
+        return 0;
+    }
+#endif
 
     lod_no = 0;
 

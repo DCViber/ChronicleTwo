@@ -2127,8 +2127,8 @@ void GamePerfStep(int mode) {
 #ifndef CT_ENABLE_TRACY
             const char *zones = std::getenv("DC2_PERF_ZONES");
             // 1: the coarse zones; fine: every zone, including those entered thousands of times a tick.
-            // hidden: fine, but only in ticks whose picture is thrown away (the Vita renderer switches it per tick).
-            gfx::profile::sampling_fine = zones != nullptr && (std::string_view(zones) == "fine" || std::string_view(zones) == "hidden");
+            // hidden / shown: fine, but only in ticks whose picture is thrown away / drawn (the Vita renderer switches it per tick).
+            gfx::profile::sampling_fine = zones != nullptr && (std::string_view(zones) == "fine" || std::string_view(zones) == "hidden" || std::string_view(zones) == "shown");
             gfx::profile::sampling = zones != nullptr && (std::string_view(zones) == "1" || gfx::profile::sampling_fine);
 #endif
             PerfLogScene("start", mode);

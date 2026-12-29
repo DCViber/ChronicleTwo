@@ -1107,7 +1107,7 @@ void PresentImage(VglTexture *image) {
         g_draws_discard = g_draws_plain = 0;
         if (Diag()) std::fprintf(stderr, "prof:   outlined characters a present %.1f, drawn with the one before %.1f; mesh commands recorded %llu, sharing the last one's matrices %llu, lighting %llu, bones %llu\n", g_outline_groups / 300.0, g_outline_merged / 300.0, g_rec_meshes, g_rec_shared[0], g_rec_shared[1], g_rec_shared[2]);
         g_rec_meshes = g_rec_shared[0] = g_rec_shared[1] = g_rec_shared[2] = 0;
-        if (g_hidden_sampled != 0) std::fprintf(stderr, "prof:   hidden ticks timed so far %llu\n", g_hidden_sampled);
+        if (g_hidden_sampled != 0) std::fprintf(stderr, "prof:   ticks timed so far %llu\n", g_hidden_sampled);
         {
             static dc2::memory::LivenessStats last{};
             const dc2::memory::LivenessStats now = dc2::memory::CurrentLivenessStats();
@@ -4776,7 +4776,13 @@ void BeginRecording(RecordingKind kind) {
         // Behind the game's schedule (the last tick ended late): leave this tick's picture out, and
         // with it the work only a drawn picture needs (shadow volumes), so the logic catches up
         // instead of the game running in slow motion. Never two in a row.
-        if (g_vita_tick_late && !g_skipped_last) {
+        // DC_VITA_MAX_GAP_MS: the longest the picture is held so (default 130 ms: Pete found it plays as smoothly as 85 and keeps time better).
+        static const uint64_t max_gap_us = [] {
+            const char *v = std::getenv("DC_VITA_MAX_GAP_MS");
+            const int   ms = v != nullptr ? std::atoi(v) : 130;
+            return static_cast<uint64_t>(std::clamp(ms, 0, 1000)) * 1000u;
+        }();
+        if (g_tick_shown && g_vita_tick_late && last_shown_us != 0 && now < last_shown_us + max_gap_us) {
             g_tick_shown = false;
             g_late_skips++;
         }
@@ -4805,10 +4811,15 @@ void BeginRecording(RecordingKind kind) {
     if (kind == RecordingKind::Game) {
         // DC2_PERF_ZONES=hidden: the perf run's zones time only ticks whose picture is thrown away (sampling_fine
         // stays on while the run measures).
-        static const bool hidden_only = [] { const char *v = std::getenv("DC2_PERF_ZONES"); return v != nullptr && std::string_view(v) == "hidden"; }();
-        if (hidden_only && gfx::profile::sampling_fine.load()) {
-            gfx::profile::sampling.store(g_drop_recording);
-            if (g_drop_recording) g_hidden_sampled++;
+        // 1: hidden ticks only, 2: shown ticks only.
+        static const int only = [] {
+            const char *v = std::getenv("DC2_PERF_ZONES");
+            return v == nullptr ? 0 : std::string_view(v) == "hidden" ? 1 : std::string_view(v) == "shown" ? 2 : 0;
+        }();
+        if (only != 0 && gfx::profile::sampling_fine.load()) {
+            const bool timed = only == 1 ? g_drop_recording : !g_drop_recording;
+            gfx::profile::sampling.store(timed);
+            if (timed) g_hidden_sampled++;
         }
     }
     g_recording = std::make_shared<Commands>();

@@ -1157,7 +1157,26 @@ int LoopDungeonMain() {
     return false;
 }
 
+#ifdef __vita__
+namespace gfx {
+bool VitaSkipHiddenDraws();
+}
+#endif
+
+namespace {
+// The Vita leaves some ticks' pictures out to keep game time; those ticks skip the drawing that only makes the
+// picture (the steps inside the draw code still run).
+bool HiddenTick() {
+#ifdef __vita__
+    return gfx::VitaSkipHiddenDraws();
+#else
+    return false;
+#endif
+}
+} // namespace
+
 void DngMainDraw() {
+    const bool hidden = HiddenTick();
     CT_PROFILE_ZONE("Dungeon draw recording");
     CT_PROFILE_SECTIONS(sections);
     CT_PROFILE_SECTION(sections, "Dungeon draw: camera and lights");
@@ -1232,7 +1251,7 @@ void DngMainDraw() {
         }
     }
 
-    if (!(BattleAreaScene->pause_flag & DNG_PAUSE_SKY_DRAW)) {
+    if (!(BattleAreaScene->pause_flag & DNG_PAUSE_SKY_DRAW) && !hidden) {
         CT_PROFILE_SECTION(sections, "Dungeon draw: sky");
         DngMainScene->DrawSky(0);
     }
@@ -1254,7 +1273,9 @@ void DngMainDraw() {
         CT_PROFILE_SECTION(sections, "Dungeon draw: map pre-draw");
         floor_map->PreDraw(view);
         CT_PROFILE_SECTION(sections, "Dungeon draw: map draw");
-        floor_map->Draw();
+        if (!hidden) {
+            floor_map->Draw();
+        }
         mgCTexture *water = tex_man->GetTexture("water", -1);
         int         water_block = -1;
 
@@ -1318,7 +1339,9 @@ void DngMainDraw() {
 
         if (DngMainScene->CheckDrawCharaShadow(0)) {
             MainChara__2->ShadowStep();
-            MainChara__2->DrawShadowDirect();
+            if (!hidden) {
+                MainChara__2->DrawShadowDirect();
+            }
         }
     }
     {
@@ -1346,19 +1369,23 @@ void DngMainDraw() {
                     pos[1] -= 20.0f;
                     mgSetDropShadowMatrix(dir, pos, normal);
                     chara->ShadowStep();
-                    chara->DrawShadowDirect();
+                    if (!hidden) {
+                        chara->DrawShadowDirect();
+                    }
                 }
             }
         }
     }
 
-    if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MONSTER_DRAW)) {
+    if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MONSTER_DRAW) && !hidden) {
         CT_PROFILE_SECTION(sections, "Dungeon draw: monster shadows");
         ActiveMonster->DrawShadowActMonster();
     }
 
     CT_PROFILE_SECTION(sections, "Dungeon draw: chest shadows");
-    TreasureBoxMan->DrawShadow(cam_pos);
+    if (!hidden) {
+        TreasureBoxMan->DrawShadow(cam_pos);
+    }
     CT_PROFILE_SECTION(sections, "Dungeon draw: shadow flush");
     mgEndDrawShadow(TEX_ShadowTexture, nullptr);
     {
@@ -1375,7 +1402,9 @@ void DngMainDraw() {
         tex_man->ReloadTexture(TreasureBoxMan->tex_block, (sceVif1Packet *) nullptr);
         camera->GetPos(cam_pos);
         CT_PROFILE_SECTION(sections, "Dungeon draw: chests");
-        TreasureBoxMan->Draw(cam_pos);
+        if (!hidden) {
+            TreasureBoxMan->Draw(cam_pos);
+        }
 
         if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MONSTER_DRAW)) {
             CT_PROFILE_SECTION(sections, "Dungeon draw: monsters");
@@ -1415,7 +1444,7 @@ void DngMainDraw() {
         mgActiveLighting(old, 0);
     }
 
-    if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MAP_DRAW)) {
+    if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MAP_DRAW) && !hidden) {
         CT_PROFILE_SECTION(sections, "Dungeon draw: depth of field");
         mgTexManager.ReloadTexture(100, (sceVif1Packet *) nullptr);
         mgCTexture *work = TEX_ShadowTexture;
@@ -1492,7 +1521,9 @@ void DngMainDraw() {
         mgCTexture *ref_tex = tex_man->GetTexture("ref", 0x59);
 
         CT_PROFILE_SECTION(sections, "Dungeon draw: water");
-        floor_map->DrawWater(DngMainScene->GetCamera(DngMainScene->active_camera), work_tex, ref_tex);
+        if (!hidden) {
+            floor_map->DrawWater(DngMainScene->GetCamera(DngMainScene->active_camera), work_tex, ref_tex);
+        }
     }
 
     if (!(BattleAreaScene->pause_flag & DNG_PAUSE_MAP_DRAW)) {
@@ -1535,7 +1566,9 @@ CT_PROFILE_SECTION(sections, "Dungeon draw: battle FX");
 CT_PROFILE_SECTION(sections, "Dungeon draw: weapon effects, sparkles");
     for (int e = 0; e < DNG_WEAPON_EFFECT_NUM; e++) {
         wep_effect[e].Step();
-        wep_effect[e].Draw();
+        if (!hidden) {
+            wep_effect[e].Draw();
+        }
     }
 
     ActiveMonster->DrawPiyori();
@@ -1661,7 +1694,7 @@ CT_PROFILE_SECTION(sections, "Dungeon draw: status board");
 CT_PROFILE_SECTION(sections, "Dungeon draw: warning gauge and minimap");
         WarningGage2.Draw();
 
-        if (!BattleAreaScene->script.running && !(BattleAreaScene->pause_flag & DNG_PAUSE_MINIMAP) && config->map != SV_CONFIG_MAP_OFF) {
+        if (!BattleAreaScene->script.running && !(BattleAreaScene->pause_flag & DNG_PAUSE_MINIMAP) && config->map != SV_CONFIG_MAP_OFF && !hidden) {
             tex_man->ReloadTexture(0x66, (sceVif1Packet *) nullptr);
             sceVu0FVECTOR pos;
 

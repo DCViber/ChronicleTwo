@@ -207,7 +207,13 @@ int COutLineDraw::Draw(float scale, float alpha) {
 
     scale = OutlineScale(scale);
 
-    if (width <= 0.0f) {
+#ifdef __vita__
+    // DC_VITA_OUTLINES=0: the pieces draw as if they had no outline (it is a few pixels wide on the Vita's screen).
+    static const bool outlines_off = [] { const char *v = std::getenv("DC_VITA_OUTLINES"); return v != nullptr && v[0] == '0'; }();
+#else
+    constexpr bool outlines_off = false;
+#endif
+    if (width <= 0.0f || outlines_off) {
         frame->SetAttrParamObjAlpha(alpha, 1);
         return mgDrawDirect(frame);
     }

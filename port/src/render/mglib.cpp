@@ -566,6 +566,9 @@ void mgCloseFont();
 int            mgAntialiasing;
 int            mgFrameRate;
 float          mgNowFrameRate;
+#ifdef __vita__
+extern "C" volatile int g_vita_tick_late; // gfx_vgl.cpp: the last tick ended behind the game's schedule
+#endif
 sceDmaChan    *DmaCH1;
 sceDmaChan    *DmaCH2;
 sceDmaChan    *DmaCH8;
@@ -2175,7 +2178,29 @@ void mgEndFrame(mgCDrawManager *manager) {
         GamePerfTickTimes(std::chrono::duration<double, std::milli>(update_end - tick_start).count(),
                           std::chrono::duration<double, std::milli>(busy_end - tick_start).count());
     }
+#ifdef __vita__
+    // The game steps a fixed game frame each tick (mgFrameRate fields), so it keeps time only when ticks keep that
+    // pace. A tick that ends behind the schedule starts the next at once and tells the renderer it may leave that
+    // picture out, so the logic catches up instead of the game running in slow motion (DC_VITA_KEEP_TIME=0: off).
+    {
+        static const bool keep_time = [] { const char *v = std::getenv("DC_VITA_KEEP_TIME"); return v == nullptr || v[0] != '0'; }();
+        static std::chrono::steady_clock::time_point due{};
+        const auto now = std::chrono::steady_clock::now();
+        const auto period = std::chrono::microseconds(1000000LL * std::max(mgFrameRate, 1) / 60);
+        const bool late = keep_time && due != std::chrono::steady_clock::time_point{} && now >= due &&
+                          now - due < std::chrono::milliseconds(250); // further behind (a load): start the schedule again
+        g_vita_tick_late = late ? 1 : 0;
+        if (late) {
+            due += period;
+            ClockPump(); // what the wait does besides waiting: the clock's ticks and their hooks (the controller)
+        } else {
+            PresentWaitFrame(old_vcount, mgFrameRate);
+            due = std::chrono::steady_clock::now() + period;
+        }
+    }
+#else
     PresentWaitFrame(old_vcount, mgFrameRate);
+#endif
     tick_start = std::chrono::steady_clock::now();
     old_vcount = mgGetVSyncCount();
     PresentTickEnd();
