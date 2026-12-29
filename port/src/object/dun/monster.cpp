@@ -2649,14 +2649,21 @@ void CMonsterMan::ThinkHost() {
     }
 
     for (int i = 0; i < MONSTER_ACTIVE_MAX; i++) {
-        CActiveMonster *monster = GetActiveMonster(i);
+        CActiveMonster *monster = nullptr;
+        {
+            CT_PROFILE_ZONE("Monster slot lookup");
+            monster = GetActiveMonster(i);
+        }
 
         if (monster == nullptr || monster->state == ACTIVE_MONSTER_NONE) {
             continue;
         }
         const auto bound_monster = active_views[i];
 
-        monster->GetEntryObjectPos(CHARA_ENTRY_GROUP_TARGET, 0, monster->center_pos);
+        {
+            CT_PROFILE_ZONE("Monster centre position");
+            monster->GetEntryObjectPos(CHARA_ENTRY_GROUP_TARGET, 0, monster->center_pos);
+        }
         monster->scoop.ok = false;
         MONSTER_SCOOP *scoop = &monster->scoop;
 
@@ -2716,7 +2723,10 @@ void CMonsterMan::ThinkHost() {
             continue;
         }
 
-        monster->CheckStatusAttr();
+        {
+            CT_PROFILE_ZONE("Monster status");
+            monster->CheckStatusAttr();
+        }
         monster->GetPosition(monster_pos);
         BASE_MONSTER_TBL *tbl = monster->tbl;
         CActionChara     *target = nullptr;
@@ -2730,15 +2740,23 @@ void CMonsterMan::ThinkHost() {
             monster->GetPosition(own_pos);
             monster->target_dist = mgDistVector(target_pos, own_pos);
 
-            if (AutoMapGen.GetNaviDistance(own_pos) < 0.0f) {
-                monster->target_dist = 9999999.0f;
+            {
+                CT_PROFILE_ZONE("Monster navigation distance");
+                if (AutoMapGen.GetNaviDistance(own_pos) < 0.0f) {
+                    monster->target_dist = 9999999.0f;
+                }
             }
 
             if (camera != nullptr) {
                 monster->camera_dist = mgDistVector(camera_pos, own_pos);
             }
 
-            if (monster->state != ACTIVE_MONSTER_DEAD && monster->CheckView(priority_limit) == MONSTER_VIEW_OUT) {
+            int view = MONSTER_VIEW_IN;
+            if (monster->state != ACTIVE_MONSTER_DEAD) {
+                CT_PROFILE_ZONE("Monster view check");
+                view = monster->CheckView(priority_limit);
+            }
+            if (monster->state != ACTIVE_MONSTER_DEAD && view == MONSTER_VIEW_OUT) {
                 continue;
             }
         }
@@ -2751,11 +2769,15 @@ void CMonsterMan::ThinkHost() {
         box.min[1] = monster_pos[1] - 200.0f;
         box.max[3] = 1.0f;
         box.min[3] = 1.0f;
-        int                  poly_num = map->GetColPoly(polys, box, 128);
+        int                  poly_num = 0;
         CTreasureBoxManager *treasure = battle->treasure_box;
+        {
+            CT_PROFILE_ZONE("Monster nearby collision polygons");
+            poly_num = map->GetColPoly(polys, box, 128);
 
-        if (treasure != nullptr) {
-            poly_num += treasure->PickupCollision(monster_pos, &polys[poly_num], box, 128 - poly_num);
+            if (treasure != nullptr) {
+                poly_num += treasure->PickupCollision(monster_pos, &polys[poly_num], box, 128 - poly_num);
+            }
         }
 
         if (target != nullptr && monster->state == ACTIVE_MONSTER_LIVE && target->murderous_time > 0 &&
@@ -2794,6 +2816,7 @@ void CMonsterMan::ThinkHost() {
         }
         MoveUnit(monster, polys, poly_num);
 
+        CT_PROFILE_ZONE("Monster damage, fades and the rest");
         for (int n = 0; n < ACTION_DAMAGE_MAX; n++) {
             ACTION_DAMAGE *damage = &monster->damage[n];
 
@@ -2944,7 +2967,10 @@ void CMonsterMan::ThinkHost() {
         }
     }
 
-    PriorityLevelCheck();
+    {
+        CT_PROFILE_ZONE("Monster priority check");
+        PriorityLevelCheck();
+    }
 }
 
 void LoadMonsterLanguage(int language);

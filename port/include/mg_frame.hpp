@@ -878,3 +878,8 @@ int mgInsideScreen(float (*corners)[4], float (*matrix)[4]);
  * @size 0x1F0
  */
 int mgInsideScreen(float (*corners)[4], float (*matrix)[4], float *out_max, float *out_min);
+
+/**
+ * The inverse of a frame's local-to-world matrix, as mgCFrame::GetInverseMatrix gives it from the matrix itself.
+ */
+void mgInverseOfLWMatrix(float (*lw)[4], float (*matrix)[4]);

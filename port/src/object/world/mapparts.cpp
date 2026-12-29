@@ -287,7 +287,9 @@ int CMapParts::GetPoly(int kind, CCPoly *poly, mgVu0FBOX &box, int max) {
             if (piece != nullptr) {
                 piece_frame = piece->frame;
 
-                if (piece_frame != nullptr) {
+                // A piece of another kind or collision type gives nothing (CMapPiece::GetPoly): skip it before
+                // the reference, which costs its frame's matrices.
+                if (piece_frame != nullptr && piece->type == kind && piece->col_type == 0) {
                     if (piece_frame->parent == nullptr) {
                         piece_frame->SetReference(&frame);
                         found = piece->GetPoly(kind, poly, box, max);

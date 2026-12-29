@@ -426,14 +426,35 @@ ArenaLifetime ArenaLifetime::Capture(const mgCMemory &memory, const void *alloca
 }
 
 bool ArenaLifetime::IsLive() const {
+    // A live answer holds until the liveness epochs move, as for ArenaBuffer::Bytes: retiring a lease, renewing a
+    // generation and rebinding an arena all move them. Monsters' slots ask this many times a tick each.
+    struct Known {
+        const mgCMemory *owner = nullptr;
+        std::uint64_t    generation = 0, heap_block = 0, epoch = 0, mapping_epoch = 0;
+    };
+    thread_local std::array<Known, 256> known_live;
+    const auto address = reinterpret_cast<std::uintptr_t>(owner) ^ static_cast<std::uintptr_t>(heap_block * 0x9E3779B1u);
+    Known     &known = known_live[static_cast<std::size_t>((address >> 4) ^ (address >> 12)) % known_live.size()];
+    {
+        const LivenessEpochs now = CurrentLivenessEpochs();
+        if (known.owner == owner && known.generation == generation && known.heap_block == heap_block && known.epoch == now.epoch &&
+            known.mapping_epoch == now.mapping_epoch && owner != nullptr) {
+            return true;
+        }
+    }
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    const LivenessEpochs  epochs = CurrentLivenessEpochs();
     const auto            entry = registry.values.find(owner);
     if (entry == registry.values.end() || entry->second.generation != generation || !StorageLiveLocked(registry, owner)) {
         return false;
     }
     const auto *block = FindLease(entry->second, heap_block);
-    return heap_block == 0 || (block != nullptr && block->kind == LeaseKind::HeapBlock);
+    const bool  live = heap_block == 0 || (block != nullptr && block->kind == LeaseKind::HeapBlock);
+    if (live) {
+        known = {.owner = owner, .generation = generation, .heap_block = heap_block, .epoch = epochs.epoch, .mapping_epoch = epochs.mapping_epoch};
+    }
+    return live;
 }
 
 bool ArenaLifetime::WouldRetireOnReset(const mgCMemory &memory, ArenaResetKind kind) const {
@@ -892,14 +913,37 @@ std::shared_ptr<const void> ArenaResource::AcquireErased(const void *type) const
 }
 
 bool ArenaResource::IsLive() const {
+    // A live answer holds until the liveness epochs move: a resource's liveness reads only arena generations,
+    // bindings and leases, whose every retiring change moves them, and entries leave only once dead. A
+    // character's slot asks this each time a monster loop looks at it.
+    struct Known {
+        const mgCMemory *owner = nullptr;
+        std::uint64_t    resource = 0, epoch = 0, mapping_epoch = 0;
+    };
+    thread_local std::array<Known, 128> known_live;
+    const auto address = reinterpret_cast<std::uintptr_t>(owner) ^ static_cast<std::uintptr_t>(resource * 0x9E3779B1u);
+    Known     &known = known_live[static_cast<std::size_t>((address >> 4) ^ (address >> 11)) % known_live.size()];
+    {
+        const LivenessEpochs now = CurrentLivenessEpochs();
+        if (owner != nullptr && known.owner == owner && known.resource == resource && known.epoch == now.epoch &&
+            known.mapping_epoch == now.mapping_epoch) {
+            return true;
+        }
+    }
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    const LivenessEpochs  epochs = CurrentLivenessEpochs();
     const auto            state = registry.values.find(owner);
     if (state == registry.values.end()) {
         return false;
     }
     const auto entry = FindResource(state->second, resource);
-    return entry != state->second.texts.end() && entry->id == resource && entry->type != nullptr && ResourceLiveLocked(registry, *entry);
+    const bool live = entry != state->second.texts.end() && entry->id == resource && entry->type != nullptr &&
+                      ResourceLiveLocked(registry, *entry);
+    if (live) {
+        known = {.owner = owner, .resource = resource, .epoch = epochs.epoch, .mapping_epoch = epochs.mapping_epoch};
+    }
+    return live;
 }
 
 bool ArenaResource::WouldRetireOnReset(const mgCMemory &memory, ArenaResetKind kind) const {
@@ -1026,15 +1070,19 @@ std::span<u8> ArenaBuffer::Bytes() const {
         ArenaBuffer   buffer;
         std::uint64_t epoch = 0, mapping_epoch = 0;
     };
-    thread_local std::array<LiveBytes, 4> live_bytes;
-    thread_local unsigned                 live_next = 0;
+    // One slot per address: the monster loops alone check a few hundred different buffers a tick, which a short
+    // list kept missing.
+    thread_local std::array<LiveBytes, 256> live_bytes;
+    const auto  slot_of = [](const void *data) {
+        const auto address = reinterpret_cast<std::uintptr_t>(data);
+        return static_cast<std::size_t>((address >> 4) ^ (address >> 12)) % 256;
+    };
+    LiveBytes  &known = live_bytes[slot_of(storage.data())];
     bytes_calls.fetch_add(1, std::memory_order_relaxed);
     {
         const LivenessEpochs now = CurrentLivenessEpochs();
-        for (const LiveBytes &known : live_bytes) {
-            if (known.epoch == now.epoch && known.mapping_epoch == now.mapping_epoch && known.buffer.SameIdentity(*this)) {
-                return storage;
-            }
+        if (known.epoch == now.epoch && known.mapping_epoch == now.mapping_epoch && known.buffer.SameIdentity(*this)) {
+            return storage;
         }
     }
     bytes_misses.fetch_add(1, std::memory_order_relaxed);
@@ -1053,10 +1101,9 @@ std::span<u8> ArenaBuffer::Bytes() const {
     const auto *lease = FindLease(source->second, allocation);
     if (lease != nullptr && address >= lease->start && address - lease->start < lease->bytes &&
         storage.size() <= lease->bytes - static_cast<std::size_t>(address - lease->start)) {
-        LiveBytes &slot = live_bytes[live_next++ % live_bytes.size()];
-        slot.buffer = *this;
-        slot.epoch = epochs.epoch;
-        slot.mapping_epoch = epochs.mapping_epoch;
+        known.buffer = *this;
+        known.epoch = epochs.epoch;
+        known.mapping_epoch = epochs.mapping_epoch;
         return storage;
     }
     return {};

@@ -562,9 +562,23 @@ void ApplyFileLocked() {
     if (!g_file_path.empty()) {
         return;
     }
-    const std::filesystem::path directory = (g_save_root / ".." / "logs").lexically_normal();
+    const std::filesystem::path history = (g_save_root / ".." / "logs").lexically_normal();
     std::error_code             error;
-    std::filesystem::create_directories(directory, error);
+    std::filesystem::create_directories(history, error);
+#ifdef __vita__
+    // The Vita writes the session log beside log.txt, so one folder holds a run's logs; earlier sessions' logs
+    // move to the logs folder.
+    const std::filesystem::path directory = (g_save_root / "..").lexically_normal();
+    for (const auto &entry : std::filesystem::directory_iterator(directory, error)) {
+        const std::string name = PathsDisplay(entry.path().filename());
+        if (name.starts_with(kLogPrefix) && name.ends_with(kLogSuffix) && entry.is_regular_file(error)) {
+            std::filesystem::rename(entry.path(), history / entry.path().filename(), error);
+        }
+    }
+    LogPruneDirectory(history, g_config.keep, {});
+#else
+    const std::filesystem::path &directory = history;
+#endif
     std::filesystem::path path = directory / std::format("{}{}{}", kLogPrefix, LogSessionId(), kLogSuffix);
     if (!g_file_sink->Open(path)) {
         CT_LOG_WARN(Main, "log: could not open {}; logging to stderr only", PathsDisplay(path));

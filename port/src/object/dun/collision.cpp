@@ -2,7 +2,16 @@
 
 #include <libvu0.h>
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 #include "collision.hpp"
 #include "mg_dataset.hpp"
@@ -209,7 +218,7 @@ int CColFrame::PickUpNearPoly(CCPoly *out, const mgVu0FBOX &box, int max) {
 
     if (collision != nullptr && (flags & COL_FRAME_FLAG_SELF)) {
         GetLWMatrix(world);
-        GetInverseMatrix(inverse);
+        mgInverseOfLWMatrix(world, inverse); // GetInverseMatrix, without working out the same matrix again
         std::memmove(bmin, box.min, sizeof(float) * 4);
         std::memmove(bmax, box.max, sizeof(float) * 4);
         corners[0][0] = bmin[0];
@@ -499,6 +508,122 @@ float trance_matrix[4][4];
 
 } // namespace
 
+namespace {
+
+// A grid over a collision mesh's triangles in X and Z, so a box query visits the triangles in the cells it covers
+// instead of all of them (the original scans every triangle; monsters, Max and the camera ask each tick). The
+// triangles found are tested and returned exactly as the scan would, in its order.
+struct PolyGrid {
+    int                        count = 0;
+    float                      sample[8][3]{}; // a few vertices, to tell a reused address holding other triangles
+    float                      origin_x = 0.0f, origin_z = 0.0f, inv_cell_x = 0.0f, inv_cell_z = 0.0f;
+    int                        side = 0;
+    std::vector<std::uint32_t> start; // per cell, into items; one more than the cells
+    std::vector<std::uint32_t> items; // triangle indices, ascending in each cell
+    std::vector<std::uint32_t> seen;  // per triangle: the query that last took it
+    std::uint32_t              query = 0;
+    std::vector<std::uint32_t> found;
+};
+
+void SampleOf(const CCPoly *poly, int count, float (&sample)[8][3]) {
+    for (int i = 0; i < 8; i++) {
+        const CCPoly &p = poly[static_cast<std::size_t>(count - 1) * static_cast<std::size_t>(i) / 7];
+        sample[i][0] = p.vertex[i % 3][0];
+        sample[i][1] = p.vertex[i % 3][1];
+        sample[i][2] = p.vertex[i % 3][2];
+    }
+}
+
+int CellOf(float value, float origin, float inv_cell, int cells) {
+    const float at = (value - origin) * inv_cell;
+    if (!(at >= 0.0f)) {
+        return 0;
+    }
+    return at >= static_cast<float>(cells - 1) ? cells - 1 : static_cast<int>(at);
+}
+
+void CellRange(const PolyGrid &grid, const CCPoly &p, int &x0, int &x1, int &z0, int &z1) {
+    const float px0 = std::min({p.vertex[0][0], p.vertex[1][0], p.vertex[2][0]});
+    const float px1 = std::max({p.vertex[0][0], p.vertex[1][0], p.vertex[2][0]});
+    const float pz0 = std::min({p.vertex[0][2], p.vertex[1][2], p.vertex[2][2]});
+    const float pz1 = std::max({p.vertex[0][2], p.vertex[1][2], p.vertex[2][2]});
+    x0 = CellOf(px0, grid.origin_x, grid.inv_cell_x, grid.side);
+    x1 = CellOf(px1, grid.origin_x, grid.inv_cell_x, grid.side);
+    z0 = CellOf(pz0, grid.origin_z, grid.inv_cell_z, grid.side);
+    z1 = CellOf(pz1, grid.origin_z, grid.inv_cell_z, grid.side);
+}
+
+std::unique_ptr<PolyGrid> BuildGrid(const CCPoly *poly, int count, const float (&sample)[8][3]) {
+    float min_x = INFINITY, max_x = -INFINITY, min_z = INFINITY, max_z = -INFINITY;
+    for (int i = 0; i < count; i++) {
+        for (const auto &v : poly[i].vertex) {
+            min_x = std::min(min_x, v[0]);
+            max_x = std::max(max_x, v[0]);
+            min_z = std::min(min_z, v[2]);
+            max_z = std::max(max_z, v[2]);
+        }
+    }
+    if (!std::isfinite(min_x) || !std::isfinite(max_x) || !std::isfinite(min_z) || !std::isfinite(max_z)) {
+        return nullptr;
+    }
+    auto grid = std::make_unique<PolyGrid>();
+    grid->count = count;
+    std::memcpy(grid->sample, sample, sizeof sample);
+    const int side = std::clamp(static_cast<int>(std::sqrt(static_cast<float>(count) / 4.0f)), 1, 64);
+    grid->side = side;
+    grid->origin_x = min_x;
+    grid->origin_z = min_z;
+    grid->inv_cell_x = max_x > min_x ? static_cast<float>(side) / (max_x - min_x) : 0.0f;
+    grid->inv_cell_z = max_z > min_z ? static_cast<float>(side) / (max_z - min_z) : 0.0f;
+    std::vector<std::uint32_t> cell_count(static_cast<std::size_t>(side * side), 0);
+    for (int i = 0; i < count; i++) {
+        int x0, x1, z0, z1;
+        CellRange(*grid, poly[i], x0, x1, z0, z1);
+        for (int z = z0; z <= z1; z++) {
+            for (int x = x0; x <= x1; x++) {
+                cell_count[static_cast<std::size_t>(z * side + x)]++;
+            }
+        }
+    }
+    grid->start.assign(cell_count.size() + 1, 0);
+    for (std::size_t c = 0; c < cell_count.size(); c++) {
+        grid->start[c + 1] = grid->start[c] + cell_count[c];
+    }
+    grid->items.resize(grid->start.back());
+    std::vector<std::uint32_t> fill(grid->start.begin(), grid->start.end() - 1);
+    for (int i = 0; i < count; i++) {
+        int x0, x1, z0, z1;
+        CellRange(*grid, poly[i], x0, x1, z0, z1);
+        for (int z = z0; z <= z1; z++) {
+            for (int x = x0; x <= x1; x++) {
+                grid->items[fill[static_cast<std::size_t>(z * side + x)]++] = static_cast<std::uint32_t>(i);
+            }
+        }
+    }
+    grid->seen.assign(static_cast<std::size_t>(count), 0);
+    return grid;
+}
+
+PolyGrid *GridFor(const CCPoly *poly, int count) {
+    static std::unordered_map<const CCPoly *, std::unique_ptr<PolyGrid>> grids;
+    static std::mutex                                                      mutex;
+    std::scoped_lock                                                       lock(mutex);
+    float                                                                  sample[8][3];
+    SampleOf(poly, count, sample);
+    if (auto found = grids.find(poly); found != grids.end() && found->second && found->second->count == count &&
+                                         std::memcmp(found->second->sample, sample, sizeof sample) == 0) {
+        return found->second.get();
+    }
+    if (grids.size() > 8192) { // floors come and go: start again rather than grow
+        grids.clear();
+    }
+    auto &slot = grids[poly];
+    slot = BuildGrid(poly, count, sample);
+    return slot.get();
+}
+
+} // namespace
+
 int CCollisionMDT::PickUpNearPoly(CCPoly *out, const mgVu0FBOX &box, int max) {
     sceVu0FVECTOR box_max;
     sceVu0FVECTOR box_min;
@@ -547,8 +672,42 @@ int CCollisionMDT::PickUpNearPoly(CCPoly *out, const mgVu0FBOX &box, int max) {
     box_min[1] = box.min[1];
     box_min[2] = box.min[2];
     box_min[3] = 1.0f;
-    polygon = poly;
-    for (; i < poly_count; i++, polygon++) {
+    // Large meshes: only the triangles in the grid cells the box covers, in the scan's order.
+    PolyGrid *grid = poly_count >= 64 && std::isfinite(box_min[0]) && std::isfinite(box_max[0]) && std::isfinite(box_min[2]) &&
+                             std::isfinite(box_max[2])
+                         ? GridFor(poly, poly_count)
+                         : nullptr;
+    if (grid != nullptr) {
+        if (++grid->query == 0) {
+            std::fill(grid->seen.begin(), grid->seen.end(), 0);
+            grid->query = 1;
+        }
+        const int x0 = CellOf(box_min[0], grid->origin_x, grid->inv_cell_x, grid->side);
+        const int x1 = CellOf(box_max[0], grid->origin_x, grid->inv_cell_x, grid->side);
+        const int z0 = CellOf(box_min[2], grid->origin_z, grid->inv_cell_z, grid->side);
+        const int z1 = CellOf(box_max[2], grid->origin_z, grid->inv_cell_z, grid->side);
+        grid->found.clear();
+        for (int z = z0; z <= z1; z++) {
+            for (int x = x0; x <= x1; x++) {
+                const std::size_t cell = static_cast<std::size_t>(z * grid->side + x);
+                for (std::uint32_t k = grid->start[cell]; k < grid->start[cell + 1]; k++) {
+                    const std::uint32_t index = grid->items[k];
+                    if (grid->seen[index] != grid->query) {
+                        grid->seen[index] = grid->query;
+                        grid->found.push_back(index);
+                    }
+                }
+            }
+        }
+        std::sort(grid->found.begin(), grid->found.end());
+    }
+    // DC_COLLISION_GRID_CHECK=1: the plain scan runs too, and any difference is logged.
+    static const bool check = [] { const char *v = std::getenv("DC_COLLISION_GRID_CHECK"); return v != nullptr && v[0] == '1'; }();
+    const int                  max_in = max;
+    std::vector<std::uint32_t> taken;
+    const std::size_t candidates = grid != nullptr ? grid->found.size() : static_cast<std::size_t>(poly_count);
+    for (std::size_t c = 0; c < candidates; c++) {
+        polygon = grid != nullptr ? &poly[grid->found[c]] : &poly[c];
         mgVectorMaxMin(poly_max, poly_min, polygon->vertex[0], polygon->vertex[1], polygon->vertex[2]);
 
         if (mgClipBox(box_max, box_min, poly_max, poly_min)) {
@@ -563,6 +722,9 @@ int CCollisionMDT::PickUpNearPoly(CCPoly *out, const mgVu0FBOX &box, int max) {
             out->attr = polygon->attr;
             out->attr_value = polygon->attr_value;
             std::memcpy(out->normal, polygon->normal, sizeof(sceVu0FVECTOR));
+            if (check) {
+                taken.push_back(static_cast<std::uint32_t>(polygon - poly));
+            }
             max--;
             count++;
             out++;
@@ -570,6 +732,25 @@ int CCollisionMDT::PickUpNearPoly(CCPoly *out, const mgVu0FBOX &box, int max) {
             if (max <= 0) {
                 break;
             }
+        }
+    }
+
+    if (check && grid != nullptr) {
+        static unsigned long long checks = 0, differ = 0;
+        std::vector<std::uint32_t> plain;
+        for (int k = 0; k < poly_count && static_cast<int>(plain.size()) < max_in; k++) {
+            mgVectorMaxMin(poly_max, poly_min, poly[k].vertex[0], poly[k].vertex[1], poly[k].vertex[2]);
+            if (mgClipBox(box_max, box_min, poly_max, poly_min)) {
+                plain.push_back(static_cast<std::uint32_t>(k));
+            }
+        }
+        checks++;
+        if (plain != taken) {
+            differ++;
+            std::fprintf(stderr, "collision grid: differs from the scan (%zu vs %zu triangles of %d)\n", taken.size(), plain.size(), poly_count);
+        }
+        if ((checks & (checks - 1)) == 0 || (checks & 1023) == 0) {
+            std::fprintf(stderr, "collision grid: %llu queries checked, %llu differed\n", checks, differ);
         }
     }
 

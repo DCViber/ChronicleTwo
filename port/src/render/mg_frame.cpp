@@ -452,11 +452,16 @@ void mgCFrame::ClearChildFlag() {
 
 void mgCFrame::GetInverseMatrix(float (*matrix)[4]) {
     sceVu0FMATRIX lw;
+
+    GetLWMatrix(lw);
+    mgInverseOfLWMatrix(lw, matrix);
+}
+
+void mgInverseOfLWMatrix(float (*lw)[4], float (*matrix)[4]) {
     sceVu0FVECTOR translation;
     float         det = {};
     float         inv_det = {};
 
-    GetLWMatrix(lw);
     det = 0.0f;
     det += lw[0][0] * lw[1][1] * lw[2][2];
     det += lw[0][1] * lw[1][2] * lw[2][0];

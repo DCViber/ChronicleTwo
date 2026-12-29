@@ -2222,7 +2222,9 @@ CT_PROFILE_SECTION(sections, "Dungeon update: damage, weapons, scores");
 
 CT_PROFILE_SECTION(sections, "Dungeon update: map and battle effects");
     map_effect.Step(&MainCamera);
+CT_PROFILE_SECTION(sections, "Dungeon update: battle FX");
     BattleFX.Step();
+CT_PROFILE_SECTION(sections, "Dungeon update: element effects");
 
     for (int e = 0; e < DNG_ELEMENT_EFFECT_NUM; e++) {
         Sparc_fx[e].Step();
@@ -2232,21 +2234,25 @@ CT_PROFILE_SECTION(sections, "Dungeon update: map and battle effects");
         fireAfterHit[e].Step();
     }
 
+CT_PROFILE_SECTION(sections, "Dungeon update: pickups");
     if (!(BattleAreaScene->pause_flag & DNG_PAUSE_PICKUPS)) {
         for (int p = 0; p < DNG_PULL_ITEM_NUM; p++) {
             PullItem[p].Step();
             PullItem[p].IsGet(player);
         }
 
+        CT_PROFILE_SECTION(sections, "Dungeon update: wires");
         for (int w = 0; w < DNG_AFTER_WIRE_NUM; w++) {
             afterWire[w].StepWire();
         }
     }
 
+CT_PROFILE_SECTION(sections, "Dungeon update: warning gauge");
     if (BattleAreaScene->statusbar_show && debag_param) {
         WarningGage2.Step();
     }
 
+CT_PROFILE_SECTION(sections, "Dungeon update: small effects");
     MiniEffPrimMan.Step();
 
     if (auto *floor_map = dc2::dungeon::MainMap().Get(); floor_map != nullptr) {
@@ -2254,9 +2260,13 @@ CT_PROFILE_SECTION(sections, "Dungeon update: map and battle effects");
 
         std::memmove(env.chara_pos, MainChara__2->position, sizeof(float) * 4);
         env.time = DngMainScene->time;
+        CT_PROFILE_SECTION(sections, "Dungeon update: map effect step");
         floor_map->EffectStep();
+        CT_PROFILE_SECTION(sections, "Dungeon update: map animation step");
         floor_map->AnimeStep(&env);
+        CT_PROFILE_SECTION(sections, "Dungeon update: map step");
         floor_map->Step();
+        CT_PROFILE_SECTION(sections, "Dungeon update: healing effects, automap");
         HealingEffectMan.Step();
         AutoMapGen.Step();
     }
