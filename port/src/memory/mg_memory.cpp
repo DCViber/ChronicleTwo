@@ -148,7 +148,35 @@ auto FindResource(ArenaState &state, std::uint64_t identity) {
 struct GenerationRegistry {
     std::mutex                                        mutex;  /**< Protects arena bindings and allocation identities. */
     std::unordered_map<const mgCMemory *, ArenaState> values; /**< State retained for each owner address. */
+    /** How many resources name each arena (owner, backing or producer), so a change to an arena no resource
+     *  names skips pruning: the game clears unnamed scratch stacks many times a tick. */
+    std::unordered_map<const mgCMemory *, std::size_t> named;
 };
+
+/** Adds (+1) or removes (-1) a resource's arenas, each once, in the registry's named counts. */
+void CountNamedLocked(GenerationRegistry &registry, const AuxiliaryResource &text, int delta) {
+    const mgCMemory *seen[8];
+    std::size_t      seen_count = 0;
+    const auto       count = [&](const mgCMemory *arena) {
+        for (std::size_t k = 0; k < seen_count; k++) {
+            if (seen[k] == arena) {
+                return;
+            }
+        }
+        if (seen_count < std::size(seen)) {
+            seen[seen_count++] = arena;
+        } else {
+            // A resource naming more than eight arenas: counted per mention, still balanced on removal.
+        }
+        auto &named = registry.named[arena];
+        named = delta > 0 ? named + 1 : named - 1;
+    };
+    count(text.owner);
+    count(text.backing);
+    for (const auto &dependency : text.dependencies) {
+        count(dependency.owner);
+    }
+}
 
 GenerationRegistry &Generations() {
     static GenerationRegistry registry;
@@ -411,13 +439,24 @@ void PruneResourcesLocked(GenerationRegistry &registry, const mgCMemory &changed
     // A resource's liveness reads only its owner, backing and producer arenas and their binding chains, so
     // only resources naming an arena bound within the changed one can have retired.
     const auto arenas = BoundArenasLocked(registry, &changed);
+    const bool any_named = std::ranges::any_of(arenas, [&registry](const mgCMemory *memory) {
+        const auto named = registry.named.find(memory);
+        return named != registry.named.end() && named->second != 0;
+    });
+    if (!any_named) {
+        return; // no resource names any affected arena
+    }
     const auto affected = [&arenas](const mgCMemory *memory) { return std::ranges::find(arenas, memory) != arenas.end(); };
     for (auto &[owner, state] : registry.values) {
         static_cast<void>(owner);
         std::erase_if(state.texts, [&](const AuxiliaryResource &text) {
             const bool named = affected(text.owner) || affected(text.backing) ||
                                std::ranges::any_of(text.dependencies, [&](const AuxiliaryDependency &dependency) { return affected(dependency.owner); });
-            return named && !ResourceLiveLocked(registry, text);
+            const bool prune = named && !ResourceLiveLocked(registry, text);
+            if (prune) {
+                CountNamedLocked(registry, text, -1);
+            }
+            return prune;
         });
     }
 }
@@ -951,6 +990,7 @@ bool ArenaBuffer::Retain(std::shared_ptr<const void> resource) const {
             return true;
         }
     }
+    CountNamedLocked(registry, candidate, +1);
     state.texts.push_back(std::move(candidate));
     return true;
 }
@@ -978,6 +1018,7 @@ ArenaResource ArenaResource::StoreErased(const ArenaBuffer &anchor, std::shared_
     ArenaResource result;
     result.owner = anchor.backing_owner;
     result.resource = candidate.id;
+    CountNamedLocked(registry, candidate, +1);
     state.texts.push_back(std::move(candidate));
     return result;
 }
@@ -995,6 +1036,7 @@ std::shared_ptr<const void> ArenaResource::AcquireErased(const void *type) const
         return {};
     }
     if (!ResourceLiveLocked(registry, *entry)) {
+        CountNamedLocked(registry, *entry, -1);
         state->second.texts.erase(entry);
         return {};
     }
@@ -1132,6 +1174,7 @@ ArenaText ArenaText::Copy(const ArenaBuffer &anchor, std::string_view text) {
     candidate.text = std::make_unique<const std::string>(text);
     result.owner = anchor.backing_owner;
     result.resource = candidate.id;
+    CountNamedLocked(registry, candidate, +1);
     state.texts.push_back(std::move(candidate));
     return result;
 }
@@ -1199,6 +1242,17 @@ std::size_t RegistryLockCounts(std::span<RegistryLockCount> out) {
         }
     }
     return used;
+}
+
+std::array<std::uint64_t, 2> RegistrySize() {
+    auto                 &registry = Generations();
+    const std::lock_guard lock(registry.mutex);
+    std::uint64_t         texts = 0;
+    for (const auto &[owner, state] : registry.values) {
+        static_cast<void>(owner);
+        texts += state.texts.size();
+    }
+    return {registry.values.size(), texts};
 }
 
 std::array<std::uint64_t, 6> LiveMissReasons() {

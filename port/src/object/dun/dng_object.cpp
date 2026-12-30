@@ -1256,9 +1256,15 @@ void CPullItem::Step() {
         bounds.min[2] = pos[2] - 60.0f;
         bounds.max[3] = 1.0f;
         bounds.min[3] = 1.0f;
-        BuffWorkData__2.stClearUsed();
-        BuffWorkData__2.stSetLocked(false);
-        polys = reinterpret_cast<CCPoly *>(BuffWorkData__2.stAlloc64(641));
+        {
+            CT_PROFILE_ZONE("Pickup scratch clear");
+            BuffWorkData__2.stClearUsed();
+            BuffWorkData__2.stSetLocked(false);
+        }
+        {
+            CT_PROFILE_ZONE("Pickup scratch alloc");
+            polys = reinterpret_cast<CCPoly *>(BuffWorkData__2.stAlloc64(641));
+        }
         {
             CT_PROFILE_ZONE("Pickup collision polygons");
             poly_count = DngMainScene->GetColPoly(polys, bounds, 128);
@@ -1266,6 +1272,7 @@ void CPullItem::Step() {
         sceVu0CopyVector(from, pos);
         sceVu0AddVector(to, pos, velocity);
 
+        CT_PROFILE_ZONE("Pickup hit checks");
         if (CheckHit(polys, poly_count, from, to, hit_pos, 1, 0x4) > 0) {
             pos[0] = hit_pos[0];
             pos[2] = hit_pos[2];

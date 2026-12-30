@@ -544,6 +544,7 @@ struct RegistryLockCount {
 };
 std::size_t RegistryLockCounts(std::span<RegistryLockCount> out);
 std::array<std::uint64_t, 6> LiveMissReasons();
+std::array<std::uint64_t, 2> RegistrySize();
 } // namespace dc2::memory
 static unsigned long long g_hoisted = 0;
 static unsigned long long g_hidden_sampled = 0;
@@ -1143,6 +1144,8 @@ void PresentImage(VglTexture *image) {
                                          (reasons[0] - last_reasons[0]) / 300.0, (reasons[1] - last_reasons[1]) / 300.0, (reasons[2] - last_reasons[2]) / 300.0,
                                          (reasons[3] - last_reasons[3]) / 300.0, (reasons[4] - last_reasons[4]) / 300.0, (reasons[5] - last_reasons[5]) / 300.0);
                 last_reasons = reasons;
+                const auto size = dc2::memory::RegistrySize();
+                if (Diag()) std::fprintf(stderr, "prof:   memory registry: %llu arenas, %llu resources\n", (unsigned long long)size[0], (unsigned long long)size[1]);
             }
             // Which functions still take the registry's lock, and how often: the slow paths left.
             static std::unordered_map<const char *, std::uint64_t> last_locks;

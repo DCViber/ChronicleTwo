@@ -55,6 +55,8 @@ struct RegistryLockCount {
 std::size_t RegistryLockCounts(std::span<RegistryLockCount> out);
 /** Why the lifetime and resource liveness caches missed (see mg_memory.cpp). */
 std::array<std::uint64_t, 6> LiveMissReasons();
+/** The registry's arena count and its total auxiliary resource count. */
+std::array<std::uint64_t, 2> RegistrySize();
 /**
  *
  * Retires stack leases while preserving unrelated completed heap blocks.
