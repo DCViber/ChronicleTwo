@@ -1,4 +1,5 @@
 #include "common.h"
+#include "profile.hpp"
 #include "mw_runtime.h"
 
 #include <libvu0.h>
@@ -1258,7 +1259,10 @@ void CPullItem::Step() {
         BuffWorkData__2.stClearUsed();
         BuffWorkData__2.stSetLocked(false);
         polys = reinterpret_cast<CCPoly *>(BuffWorkData__2.stAlloc64(641));
-        poly_count = DngMainScene->GetColPoly(polys, bounds, 128);
+        {
+            CT_PROFILE_ZONE("Pickup collision polygons");
+            poly_count = DngMainScene->GetColPoly(polys, bounds, 128);
+        }
         sceVu0CopyVector(from, pos);
         sceVu0AddVector(to, pos, velocity);
 

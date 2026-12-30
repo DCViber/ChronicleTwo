@@ -162,11 +162,59 @@ GenerationRegistry &Generations() {
  */
 std::atomic<std::uint64_t> liveness_epoch{1};
 
-void EndLivenessLocked() {
-    liveness_epoch.fetch_add(1, std::memory_order_acq_rel);
+// Per-arena epochs, hashed by address (a shared slot only costs extra misses). A change to an arena that no other
+// arena is bound within (a scratch stack being cleared, which the game does many times a tick) can only end what
+// names that arena itself, so it moves just that arena's epoch; a change to an arena others are bound within moves
+// liveness_epoch, which every cached answer reads.
+std::array<std::atomic<std::uint64_t>, 1024> arena_epochs{};
+
+std::atomic<std::uint64_t> &ArenaEpochSlot(const mgCMemory *memory) {
+    const auto address = reinterpret_cast<std::uintptr_t>(memory);
+    return arena_epochs[static_cast<std::size_t>((address >> 4) ^ (address >> 14)) % arena_epochs.size()];
+}
+
+std::uint64_t ArenaEpoch(const mgCMemory *memory) {
+    return ArenaEpochSlot(memory).load(std::memory_order_acquire);
+}
+
+void EndLivenessLocked(const GenerationRegistry &registry, const mgCMemory &memory) {
+    for (const auto &[owner, state] : registry.values) {
+        static_cast<void>(owner);
+        if (state.binding && state.binding->parent == &memory) {
+            liveness_epoch.fetch_add(1, std::memory_order_acq_rel);
+            return;
+        }
+    }
+    ArenaEpochSlot(&memory).fetch_add(1, std::memory_order_acq_rel);
 }
 
 std::atomic<std::uint64_t> storage_misses{0}, bytes_misses{0}, bytes_calls{0};
+// Why the lifetime and resource caches missed: [0] another key in the slot, [1] same key but an epoch moved,
+// [2] answered without caching. Lifetimes first, then resources.
+std::array<std::atomic<std::uint64_t>, 6> live_miss_reasons{};
+
+// How often each function takes the registry's lock (the slow path of every liveness check), for the Vita's
+// diagnostics: a fixed table keyed by the function's name pointer.
+struct LockCount {
+    std::atomic<const char *>  name{nullptr};
+    std::atomic<std::uint64_t> count{0};
+};
+std::array<LockCount, 64> lock_counts;
+
+void CountRegistryLock(const char *name) {
+    const auto start = (reinterpret_cast<std::uintptr_t>(name) >> 3) % lock_counts.size();
+    for (std::size_t probe = 0; probe < lock_counts.size(); ++probe) {
+        LockCount  &slot = lock_counts[(start + probe) % lock_counts.size()];
+        const char *seen = slot.name.load(std::memory_order_relaxed);
+        if (seen == nullptr && slot.name.compare_exchange_strong(seen, name)) {
+            seen = name;
+        }
+        if (seen == name) {
+            slot.count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
 
 /**
  *
@@ -177,6 +225,7 @@ struct LivenessCacheEntry {
     const mgCMemory *memory = nullptr;       /**< Arena the entry describes. */
     std::uint64_t    epoch = 0;              /**< liveness_epoch when it was read. */
     std::uint64_t    mapping_epoch = 0;      /**< kz::arena::Epoch() when it was read. */
+    std::uint64_t    arena_epoch = 0;        /**< The arena's own epoch when it was read. */
     bool             live = false;           /**< Whether its storage was live. */
     bool             has_generation = false; /**< Whether `generation` was read. */
     std::uint64_t    generation = 0;         /**< Its generation. */
@@ -203,12 +252,14 @@ LivenessCacheEntry &LivenessCacheSlot(const mgCMemory &memory) {
 
 bool LivenessCacheCurrent(const LivenessCacheEntry &entry) {
     const LivenessEpochs epochs = CurrentLivenessEpochs();
-    return entry.epoch == epochs.epoch && entry.mapping_epoch == epochs.mapping_epoch;
+    return entry.epoch == epochs.epoch && entry.mapping_epoch == epochs.mapping_epoch && entry.arena_epoch == ArenaEpoch(entry.memory);
 }
 
 void LivenessCacheStore(LivenessCacheEntry &entry, const mgCMemory &memory, const LivenessEpochs &epochs) {
-    if (entry.memory != &memory || entry.epoch != epochs.epoch || entry.mapping_epoch != epochs.mapping_epoch) {
-        entry = {.memory = &memory, .epoch = epochs.epoch, .mapping_epoch = epochs.mapping_epoch};
+    const std::uint64_t arena_epoch = ArenaEpoch(&memory);
+    if (entry.memory != &memory || entry.epoch != epochs.epoch || entry.mapping_epoch != epochs.mapping_epoch ||
+        entry.arena_epoch != arena_epoch) {
+        entry = {.memory = &memory, .epoch = epochs.epoch, .mapping_epoch = epochs.mapping_epoch, .arena_epoch = arena_epoch};
     }
 }
 
@@ -377,6 +428,7 @@ ArenaLifetime ArenaLifetime::Capture(const mgCMemory &memory) {
     ArenaLifetime         result;
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     if (!StorageLiveLocked(registry, &memory)) {
         return result;
     }
@@ -403,6 +455,7 @@ ArenaLifetime ArenaLifetime::Capture(const mgCMemory &memory, const void *alloca
     ArenaLifetime         result;
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     if (allocation == nullptr || !StorageLiveLocked(registry, &memory)) {
         return result;
     }
@@ -426,40 +479,57 @@ ArenaLifetime ArenaLifetime::Capture(const mgCMemory &memory, const void *alloca
 }
 
 bool ArenaLifetime::IsLive() const {
+    if (owner == nullptr) {
+        return false; // an empty lifetime: the registry never holds a null arena
+    }
     // A live answer holds until the liveness epochs move, as for ArenaBuffer::Bytes: retiring a lease, renewing a
     // generation and rebinding an arena all move them. Monsters' slots ask this many times a tick each.
     struct Known {
         const mgCMemory *owner = nullptr;
-        std::uint64_t    generation = 0, heap_block = 0, epoch = 0, mapping_epoch = 0;
+        std::uint64_t    generation = 0, heap_block = 0, epoch = 0, mapping_epoch = 0, arena_epoch = 0;
+        bool             live = false;
     };
     thread_local std::array<Known, 256> known_live;
     const auto address = reinterpret_cast<std::uintptr_t>(owner) ^ static_cast<std::uintptr_t>(heap_block * 0x9E3779B1u);
     Known     &known = known_live[static_cast<std::size_t>((address >> 4) ^ (address >> 12)) % known_live.size()];
     {
         const LivenessEpochs now = CurrentLivenessEpochs();
-        if (known.owner == owner && known.generation == generation && known.heap_block == heap_block && known.epoch == now.epoch &&
-            known.mapping_epoch == now.mapping_epoch && owner != nullptr) {
-            return true;
+        const bool same = known.owner == owner && known.generation == generation && known.heap_block == heap_block;
+        if (same && known.epoch == now.epoch && known.mapping_epoch == now.mapping_epoch && owner != nullptr &&
+            known.arena_epoch == ArenaEpoch(owner)) {
+            return known.live;
         }
+        live_miss_reasons[same ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
     }
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     const LivenessEpochs  epochs = CurrentLivenessEpochs();
+    // A dead answer is kept too: generations and lease identities never come back, and what could make storage
+    // live again (binding an arena) moves the epochs.
+    const auto remember = [&](bool live) {
+        if (owner != nullptr) {
+            known = {.owner = owner, .generation = generation, .heap_block = heap_block, .epoch = epochs.epoch,
+                     .mapping_epoch = epochs.mapping_epoch, .arena_epoch = ArenaEpoch(owner), .live = live};
+        }
+        return live;
+    };
     const auto            entry = registry.values.find(owner);
-    if (entry == registry.values.end() || entry->second.generation != generation || !StorageLiveLocked(registry, owner)) {
-        return false;
+    if (entry == registry.values.end()) {
+        live_miss_reasons[2].fetch_add(1, std::memory_order_relaxed);
+        return false; // not cached: an arena first used later starts here
+    }
+    if (entry->second.generation != generation || !StorageLiveLocked(registry, owner)) {
+        return remember(false);
     }
     const auto *block = FindLease(entry->second, heap_block);
-    const bool  live = heap_block == 0 || (block != nullptr && block->kind == LeaseKind::HeapBlock);
-    if (live) {
-        known = {.owner = owner, .generation = generation, .heap_block = heap_block, .epoch = epochs.epoch, .mapping_epoch = epochs.mapping_epoch};
-    }
-    return live;
+    return remember(heap_block == 0 || (block != nullptr && block->kind == LeaseKind::HeapBlock));
 }
 
 bool ArenaLifetime::WouldRetireOnReset(const mgCMemory &memory, ArenaResetKind kind) const {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     const auto            entry = registry.values.find(owner);
     if (entry == registry.values.end() || entry->second.generation != generation ||
         !StorageLiveLocked(registry, owner)) {
@@ -480,6 +550,7 @@ std::uint64_t ArenaGeneration(const mgCMemory &memory) {
     }
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     const LivenessEpochs  epochs = CurrentLivenessEpochs();
     const std::uint64_t   generation = registry.values.try_emplace(&memory).first->second.generation;
     LivenessCacheStore(cached, memory, epochs);
@@ -496,6 +567,7 @@ bool ArenaStorageLive(const mgCMemory &memory) {
     storage_misses.fetch_add(1, std::memory_order_relaxed);
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     const LivenessEpochs  epochs = CurrentLivenessEpochs();
     const bool            live = StorageLiveLocked(registry, &memory);
     LivenessCacheStore(cached, memory, epochs);
@@ -513,7 +585,8 @@ namespace {
 void ForgetArenaBinding(const mgCMemory &memory) {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
-    EndLivenessLocked();
+    CountRegistryLock(__func__);
+    EndLivenessLocked(registry, memory);
     registry.values[&memory].binding.reset();
     PruneResourcesLocked(registry, memory);
 }
@@ -526,6 +599,7 @@ void ForgetArenaBinding(const mgCMemory &memory) {
 std::optional<ArenaBinding> RebindProof(const mgCMemory &memory, const void *buffer, std::size_t bytes) {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     const auto            entry = registry.values.find(&memory);
     if (!StorageLiveLocked(registry, &memory) || !RangeFits(*entry->second.binding, buffer, bytes)) {
         return std::nullopt;
@@ -544,6 +618,7 @@ std::optional<ArenaBinding> RebindProof(const mgCMemory &memory, const void *buf
 bool SelfContains(const mgCMemory &memory, const void *buffer) {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     const auto            entry = registry.values.find(&memory);
     return entry != registry.values.end() && entry->second.binding &&
            RangeFits(*entry->second.binding, buffer, 0);
@@ -557,6 +632,7 @@ bool SelfContains(const mgCMemory &memory, const void *buffer) {
 std::optional<ArenaBinding> ChildProof(const mgCMemory &parent, const void *buffer, std::size_t bytes) {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     const auto            entry = registry.values.find(&parent);
     if (!StorageLiveLocked(registry, &parent)) {
         return std::nullopt;
@@ -584,6 +660,7 @@ std::optional<ArenaBinding> ChildProof(const mgCMemory &parent, const void *buff
 std::optional<ArenaBinding> BorrowProof(const mgCMemory &parent, const void *buffer, std::size_t bytes) {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     auto                 &entry = registry.values[&parent];
     if (!StorageLiveLocked(registry, &parent) || parent.stack == nullptr || parent.stack_size < 0 ||
         !RangeFits(*entry.binding, buffer, bytes)) {
@@ -637,6 +714,7 @@ std::optional<ArenaBinding> RootProof(const void *buffer, std::size_t bytes) {
 std::optional<ArenaBinding> RenewRootProof(const mgCMemory &memory, const void *buffer, std::size_t bytes) {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     const auto            entry = registry.values.find(&memory);
     if (entry == registry.values.end() || !entry->second.binding || entry->second.binding->parent != nullptr) {
         return std::nullopt;
@@ -656,6 +734,7 @@ std::optional<ArenaBinding> RenewRootProof(const mgCMemory &memory, const void *
 bool BindingIndependentOf(const ArenaBinding &binding, const mgCMemory &memory) {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     const mgCMemory      *parent = binding.parent;
     for (std::size_t depth = 0; parent != nullptr && depth <= registry.values.size(); ++depth) {
         if (parent == &memory) {
@@ -704,7 +783,8 @@ std::optional<ArenaBinding> ShareProof(const mgCMemory &source, std::span<u_long
 void InstallArenaBinding(const mgCMemory &memory, ArenaBinding binding) {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
-    EndLivenessLocked();
+    CountRegistryLock(__func__);
+    EndLivenessLocked(registry, memory);
     registry.values[&memory].binding = binding;
     PruneResourcesLocked(registry, memory);
 }
@@ -714,7 +794,8 @@ void InstallArenaBinding(const mgCMemory &memory, ArenaBinding binding) {
 void InvalidateArenaGeneration(const mgCMemory &memory) {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
-    EndLivenessLocked();
+    CountRegistryLock(__func__);
+    EndLivenessLocked(registry, memory);
     if (const auto it = registry.values.find(&memory); it != registry.values.end()) {
         if (it->second.generation == std::numeric_limits<std::uint64_t>::max()) {
             std::abort();
@@ -735,6 +816,7 @@ namespace {
 void RecordArenaAllocation(const mgCMemory &memory, const void *start, std::size_t bytes, LeaseKind kind = LeaseKind::Allocation) {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     // The registry's states are never erased and an unordered_map's elements stay put, so the last one found
     // stays good; read and written under the mutex.
     static const mgCMemory *last_memory = nullptr;
@@ -758,7 +840,8 @@ void RecordArenaAllocation(const mgCMemory &memory, const void *start, std::size
 void RetireArenaRange(const mgCMemory &memory, const void *start, std::size_t bytes) {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
-    EndLivenessLocked();
+    CountRegistryLock(__func__);
+    EndLivenessLocked(registry, memory);
     auto      &leases = registry.values[&memory].leases;
     const auto begin = reinterpret_cast<std::uintptr_t>(start);
     std::erase_if(leases, [begin, bytes](const AllocationLease &lease) {
@@ -776,7 +859,8 @@ void RetireArenaRange(const mgCMemory &memory, const void *start, std::size_t by
 void ResizeHeapBlock(const mgCMemory &memory, const void *start, std::size_t bytes) {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
-    EndLivenessLocked();
+    CountRegistryLock(__func__);
+    EndLivenessLocked(registry, memory);
     auto       &leases = registry.values[&memory].leases;
     const auto  address = reinterpret_cast<std::uintptr_t>(start);
     std::size_t old_bytes = 0;
@@ -814,6 +898,7 @@ namespace {
 void GrowArenaAllocation(const mgCMemory &memory, const void *start, std::size_t bytes) {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     auto                 &leases = registry.values[&memory].leases;
     for (auto lease = leases.rbegin(); lease != leases.rend(); ++lease) {
         if (lease->kind == LeaseKind::Allocation && lease->start == reinterpret_cast<std::uintptr_t>(start)) {
@@ -831,6 +916,7 @@ std::span<u8> AllocationBytes(const mgCMemory &memory, const void *pointer) {
     }
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     const auto            it = registry.values.find(&memory);
     if (it == registry.values.end() || !StorageLiveLocked(registry, &memory)) {
         return {};
@@ -851,6 +937,7 @@ bool ArenaBuffer::Retain(std::shared_ptr<const void> resource) const {
     }
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     AuxiliaryResource     candidate{owner, backing_owner, owner_generation, backing_generation, allocation, reinterpret_cast<std::uintptr_t>(storage.data()), storage.size(), 0, {}, resource, nullptr, {}};
     if (!ResourceLiveLocked(registry, candidate)) {
         return false;
@@ -875,6 +962,7 @@ ArenaResource ArenaResource::StoreErased(const ArenaBuffer &anchor, std::shared_
     }
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     AuxiliaryResource     candidate{anchor.owner, anchor.backing_owner, anchor.owner_generation, anchor.backing_generation, anchor.allocation, reinterpret_cast<std::uintptr_t>(anchor.storage.data()), anchor.storage.size(), 0, {}, std::move(value), type, {}};
     for (const auto &dependency : dependencies) {
         candidate.dependencies.push_back({dependency.owner, dependency.generation, dependency.heap_block});
@@ -897,6 +985,7 @@ ArenaResource ArenaResource::StoreErased(const ArenaBuffer &anchor, std::shared_
 std::shared_ptr<const void> ArenaResource::AcquireErased(const void *type) const {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     const auto            state = registry.values.find(owner);
     if (state == registry.values.end()) {
         return {};
@@ -913,35 +1002,80 @@ std::shared_ptr<const void> ArenaResource::AcquireErased(const void *type) const
 }
 
 bool ArenaResource::IsLive() const {
+    if (owner == nullptr) {
+        return false; // an empty handle: the registry never holds a null arena
+    }
     // A live answer holds until the liveness epochs move: a resource's liveness reads only arena generations,
     // bindings and leases, whose every retiring change moves them, and entries leave only once dead. A
     // character's slot asks this each time a monster loop looks at it.
+    // The arenas its liveness reads, and their own epochs: a resource naming more is not cached.
     struct Known {
         const mgCMemory *owner = nullptr;
         std::uint64_t    resource = 0, epoch = 0, mapping_epoch = 0;
+        int              arena_count = 0;
+        bool             live = false;
+        const mgCMemory *arenas[6]{};
+        std::uint64_t    arena_epochs[6]{};
     };
-    thread_local std::array<Known, 128> known_live;
+    thread_local std::array<Known, 512> known_live;
+    const auto arenas_current = [](const Known &entry) {
+        for (int k = 0; k < entry.arena_count; k++) {
+            if (ArenaEpoch(entry.arenas[k]) != entry.arena_epochs[k]) {
+                return false;
+            }
+        }
+        return true;
+    };
     const auto address = reinterpret_cast<std::uintptr_t>(owner) ^ static_cast<std::uintptr_t>(resource * 0x9E3779B1u);
     Known     &known = known_live[static_cast<std::size_t>((address >> 4) ^ (address >> 11)) % known_live.size()];
     {
         const LivenessEpochs now = CurrentLivenessEpochs();
-        if (owner != nullptr && known.owner == owner && known.resource == resource && known.epoch == now.epoch &&
-            known.mapping_epoch == now.mapping_epoch) {
-            return true;
+        const bool same = owner != nullptr && known.owner == owner && known.resource == resource && known.arena_count > 0;
+        if (same && known.epoch == now.epoch && known.mapping_epoch == now.mapping_epoch && arenas_current(known)) {
+            return known.live;
         }
+        live_miss_reasons[same ? 4 : 3].fetch_add(1, std::memory_order_relaxed);
     }
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     const LivenessEpochs  epochs = CurrentLivenessEpochs();
     const auto            state = registry.values.find(owner);
     if (state == registry.values.end()) {
         return false;
     }
     const auto entry = FindResource(state->second, resource);
-    const bool live = entry != state->second.texts.end() && entry->id == resource && entry->type != nullptr &&
-                      ResourceLiveLocked(registry, *entry);
-    if (live) {
-        known = {.owner = owner, .resource = resource, .epoch = epochs.epoch, .mapping_epoch = epochs.mapping_epoch};
+    const bool found = entry != state->second.texts.end() && entry->id == resource;
+    const bool live = found && entry->type != nullptr && ResourceLiveLocked(registry, *entry);
+    if (!found) {
+        // Gone for good: identities never revive.
+        Known next{.owner = owner, .resource = resource, .epoch = epochs.epoch, .mapping_epoch = epochs.mapping_epoch, .arena_count = 1};
+        next.arenas[0] = owner;
+        next.arena_epochs[0] = ArenaEpoch(owner);
+        known = next;
+    } else {
+        Known next{.owner = owner, .resource = resource, .epoch = epochs.epoch, .mapping_epoch = epochs.mapping_epoch, .live = live};
+        const auto add = [&next](const mgCMemory *arena) {
+            for (int k = 0; k < next.arena_count; k++) {
+                if (next.arenas[k] == arena) {
+                    return true;
+                }
+            }
+            if (next.arena_count == 6) {
+                return false;
+            }
+            next.arenas[next.arena_count] = arena;
+            next.arena_epochs[next.arena_count++] = ArenaEpoch(arena);
+            return true;
+        };
+        bool fits = add(owner) && add(entry->owner) && add(entry->backing);
+        for (const auto &dependency : entry->dependencies) {
+            fits = fits && add(dependency.owner);
+        }
+        if (!fits) {
+            live_miss_reasons[5].fetch_add(1, std::memory_order_relaxed);
+        }
+        known = fits ? next : Known{};
     }
     return live;
 }
@@ -949,6 +1083,7 @@ bool ArenaResource::IsLive() const {
 bool ArenaResource::WouldRetireOnReset(const mgCMemory &memory, ArenaResetKind kind) const {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     const auto            state = registry.values.find(owner);
     if (state == registry.values.end()) {
         return false;
@@ -974,6 +1109,7 @@ ArenaText ArenaText::Copy(const ArenaBuffer &anchor, std::string_view text) {
     ArenaText             result;
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     AuxiliaryResource     candidate{anchor.owner, anchor.backing_owner, anchor.owner_generation, anchor.backing_generation, anchor.allocation, reinterpret_cast<std::uintptr_t>(anchor.storage.data()), anchor.storage.size(), 0, {}, {}, nullptr, {}};
     if (!ResourceLiveLocked(registry, candidate)) {
         return result;
@@ -1003,6 +1139,7 @@ ArenaText ArenaText::Copy(const ArenaBuffer &anchor, std::string_view text) {
 std::optional<std::string_view> ArenaText::Text() const {
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     const auto            state = registry.values.find(owner);
     if (state == registry.values.end()) {
         return std::nullopt;
@@ -1022,6 +1159,7 @@ ArenaBuffer ArenaBuffer::Bind(mgCMemory &logical_owner, std::span<u8> storage, m
     const mgCMemory      *source_owner = backing != nullptr ? backing : &logical_owner;
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     if (!StorageLiveLocked(registry, &logical_owner) || !StorageLiveLocked(registry, source_owner)) {
         return result;
     }
@@ -1052,6 +1190,25 @@ bool ArenaBuffer::SameIdentity(const ArenaBuffer &other) const noexcept {
            storage.data() == other.storage.data() && storage.size() == other.storage.size();
 }
 
+std::size_t RegistryLockCounts(std::span<RegistryLockCount> out) {
+    std::size_t used = 0;
+    for (const LockCount &slot : lock_counts) {
+        const char *name = slot.name.load(std::memory_order_relaxed);
+        if (name != nullptr && used < out.size()) {
+            out[used++] = {.name = name, .count = slot.count.load(std::memory_order_relaxed)};
+        }
+    }
+    return used;
+}
+
+std::array<std::uint64_t, 6> LiveMissReasons() {
+    std::array<std::uint64_t, 6> out{};
+    for (std::size_t k = 0; k < out.size(); k++) {
+        out[k] = live_miss_reasons[k].load(std::memory_order_relaxed);
+    }
+    return out;
+}
+
 LivenessStats CurrentLivenessStats() {
     return {.epochs = liveness_epoch.load(std::memory_order_relaxed),
             .storage_misses = storage_misses.load(std::memory_order_relaxed),
@@ -1068,7 +1225,7 @@ std::span<u8> ArenaBuffer::Bytes() const {
     // leases. The renderer asks for the same few buffers hundreds of times a tick (each packet it adds).
     struct LiveBytes {
         ArenaBuffer   buffer;
-        std::uint64_t epoch = 0, mapping_epoch = 0;
+        std::uint64_t epoch = 0, mapping_epoch = 0, owner_epoch = 0, backing_epoch = 0;
     };
     // One slot per address: the monster loops alone check a few hundred different buffers a tick, which a short
     // list kept missing.
@@ -1081,13 +1238,15 @@ std::span<u8> ArenaBuffer::Bytes() const {
     bytes_calls.fetch_add(1, std::memory_order_relaxed);
     {
         const LivenessEpochs now = CurrentLivenessEpochs();
-        if (known.epoch == now.epoch && known.mapping_epoch == now.mapping_epoch && known.buffer.SameIdentity(*this)) {
+        if (known.epoch == now.epoch && known.mapping_epoch == now.mapping_epoch && known.buffer.SameIdentity(*this) &&
+            known.owner_epoch == ArenaEpoch(owner) && known.backing_epoch == ArenaEpoch(backing_owner)) {
             return storage;
         }
     }
     bytes_misses.fetch_add(1, std::memory_order_relaxed);
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     const LivenessEpochs  epochs = CurrentLivenessEpochs();
     const auto            logical = registry.values.find(owner);
     const auto            source = registry.values.find(backing_owner);
@@ -1104,6 +1263,8 @@ std::span<u8> ArenaBuffer::Bytes() const {
         known.buffer = *this;
         known.epoch = epochs.epoch;
         known.mapping_epoch = epochs.mapping_epoch;
+        known.owner_epoch = ArenaEpoch(owner);
+        known.backing_epoch = ArenaEpoch(backing_owner);
         return storage;
     }
     return {};
@@ -1115,6 +1276,7 @@ bool ArenaBuffer::WouldRetireOnReset(const mgCMemory &memory, ArenaResetKind kin
     }
     auto                 &registry = Generations();
     const std::lock_guard lock(registry.mutex);
+    CountRegistryLock(__func__);
     const auto            logical = registry.values.find(owner);
     const auto            source = registry.values.find(backing_owner);
     if (logical == registry.values.end() || source == registry.values.end() ||

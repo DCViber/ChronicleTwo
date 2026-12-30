@@ -23,6 +23,7 @@ extern "C" void vglSetFramebufferStoreLoadMode(GLuint id, GLboolean store, GLboo
 extern "C" void vglSetupRenderTargetScenesNum(uint8_t display_size, uint8_t fbo_size); // our vitaGL build has it
 
 #include <algorithm>
+#include <span>
 #include <string_view>
 #include "gfx/profile.hpp"
 #include <array>
@@ -537,6 +538,12 @@ struct LivenessStats {
     std::uint64_t epochs = 0, storage_misses = 0, bytes_misses = 0, bytes_calls = 0;
 };
 LivenessStats CurrentLivenessStats();
+struct RegistryLockCount {
+    const char   *name;
+    std::uint64_t count;
+};
+std::size_t RegistryLockCounts(std::span<RegistryLockCount> out);
+std::array<std::uint64_t, 6> LiveMissReasons();
 } // namespace dc2::memory
 static unsigned long long g_hoisted = 0;
 static unsigned long long g_hidden_sampled = 0;
@@ -1129,6 +1136,34 @@ void PresentImage(VglTexture *image) {
                                      (now.epochs - last.epochs) / 300.0, (now.storage_misses - last.storage_misses) / 300.0,
                                      (now.bytes_calls - last.bytes_calls) / 300.0, (now.bytes_misses - last.bytes_misses) / 300.0);
             last = now;
+            {
+                static std::array<std::uint64_t, 6> last_reasons{};
+                const auto                          reasons = dc2::memory::LiveMissReasons();
+                if (Diag()) std::fprintf(stderr, "prof:   liveness misses a present: lifetimes %.1f other key, %.1f stale, %.1f uncached; resources %.1f other key, %.1f stale, %.1f too many arenas\n",
+                                         (reasons[0] - last_reasons[0]) / 300.0, (reasons[1] - last_reasons[1]) / 300.0, (reasons[2] - last_reasons[2]) / 300.0,
+                                         (reasons[3] - last_reasons[3]) / 300.0, (reasons[4] - last_reasons[4]) / 300.0, (reasons[5] - last_reasons[5]) / 300.0);
+                last_reasons = reasons;
+            }
+            // Which functions still take the registry's lock, and how often: the slow paths left.
+            static std::unordered_map<const char *, std::uint64_t> last_locks;
+            std::array<dc2::memory::RegistryLockCount, 64>          locks{};
+            const std::size_t                                       n = dc2::memory::RegistryLockCounts(locks);
+            std::vector<std::pair<std::uint64_t, const char *>>     moved;
+            for (std::size_t k = 0; k < n; k++) {
+                const std::uint64_t delta = locks[k].count - last_locks[locks[k].name];
+                last_locks[locks[k].name] = locks[k].count;
+                if (delta != 0) moved.emplace_back(delta, locks[k].name);
+            }
+            std::sort(moved.begin(), moved.end(), std::greater{});
+            if (Diag() && !moved.empty()) {
+                std::string line = "prof:   registry locks a present:";
+                for (std::size_t k = 0; k < moved.size() && k < 8; k++) {
+                    char part[96];
+                    std::snprintf(part, sizeof part, " %s %.1f,", moved[k].second, moved[k].first / 300.0);
+                    line += part;
+                }
+                std::fprintf(stderr, "%s\n", line.c_str());
+            }
         }
         g_outline_groups = g_outline_merged = 0;
         g_hoisted = 0;

@@ -7,6 +7,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <array>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -44,6 +45,16 @@ struct LivenessStats {
     std::uint64_t epochs = 0, storage_misses = 0, bytes_misses = 0, bytes_calls = 0;
 };
 LivenessStats CurrentLivenessStats();
+
+/** One function's count of registry lock takings (each a liveness check's slow path). */
+struct RegistryLockCount {
+    const char   *name;
+    std::uint64_t count;
+};
+/** Fills out with every function's count so far; returns how many. */
+std::size_t RegistryLockCounts(std::span<RegistryLockCount> out);
+/** Why the lifetime and resource liveness caches missed (see mg_memory.cpp). */
+std::array<std::uint64_t, 6> LiveMissReasons();
 /**
  *
  * Retires stack leases while preserving unrelated completed heap blocks.
