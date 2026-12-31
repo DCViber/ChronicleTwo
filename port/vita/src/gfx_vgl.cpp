@@ -237,6 +237,7 @@ static int                               g_cadence = 1;
 static bool                              g_tick_shown = true; // decided when the tick's recording begins
 // A tick whose picture is not drawn has its recording thrown away: its draws are not recorded at all.
 static bool                              g_drop_recording = false;
+static bool                              g_game_tick_hidden = false; // the last game tick's picture is thrown away
 // How long a game tick's recording takes (logic and drawing calls), smoothed: a tick may be shown
 // while the GL thread is still on the last picture if that will be done by the time this one is.
 static uint64_t                          g_rec_begin_us = 0;
@@ -549,6 +550,8 @@ std::array<std::uint64_t, 2> RegistrySize();
 static unsigned long long g_hoisted = 0;
 static unsigned long long g_hidden_sampled = 0;
 extern unsigned long long g_map_culled_parts;
+static unsigned long long g_map_merge[4] = {}, g_map_pieces_counted = 0; // MapPieceTally
+extern unsigned long long g_hidden_prims_skipped; // mg_drawprim.cpp
 extern unsigned long long g_visual_deferred_animated; // mg_visual.cpp // map.cpp: parts left out past the fog // DC2_PERF_ZONES=hidden: hidden ticks timed
 static unsigned long long g_rec_meshes = 0, g_rec_shared[3] = {}; // mesh commands recorded; constants shared (mc, p0, bones)
 static unsigned long long g_outline_groups = 0, g_outline_merged = 0; // outlined characters; those drawn with the one before
@@ -1122,6 +1125,19 @@ void PresentImage(VglTexture *image) {
             if (Diag() && g_map_culled_parts != last_culled) {
                 std::fprintf(stderr, "prof:   map parts left out past the fog %.1f a tick\n", (g_map_culled_parts - last_culled) / 300.0);
                 last_culled = g_map_culled_parts;
+            }
+            if (Diag() && g_map_pieces_counted > 0) {
+                std::fprintf(stderr, "prof:   map pieces drawn %.1f a present, draws %.1f; if merged: same texture/state/flags %.1f, also colours %.1f, also matrix %.1f\n",
+                             g_map_pieces_counted / 300.0, g_map_merge[0] / 300.0, g_map_merge[1] / 300.0, g_map_merge[2] / 300.0, g_map_merge[3] / 300.0);
+                g_map_pieces_counted = 0;
+                for (auto &n : g_map_merge) n = 0;
+            }
+            {
+                static unsigned long long last_prims = 0;
+                if (Diag() && g_hidden_prims_skipped != last_prims) {
+                    std::fprintf(stderr, "prof:   2D shapes not built on hidden ticks %.1f a present\n", (g_hidden_prims_skipped - last_prims) / 300.0);
+                    last_prims = g_hidden_prims_skipped;
+                }
             }
             static unsigned long long last_animated = 0;
             if (Diag() && g_visual_deferred_animated != last_animated) {
@@ -3626,6 +3642,8 @@ LogicalRect LogicalFrame(TextureHandle) { return LogicalFrame(); }
 // Whether this tick needs its shadow volumes: shadows on, and its picture drawn.
 bool          VitaTickShown() { return g_shadows_on && (!g_worker_on || g_tick_shown); }
 // Whether this tick's picture will be drawn at all (its recording is dropped otherwise).
+// Whether shadows are switched on at all (L + R + Left).
+bool          VitaShadowsOn() { return g_shadows_on; }
 bool          VitaTickDrawn() { return !g_worker_on || g_tick_shown; }
 bool          VitaPerfMode() { return g_perf_mode; }
 // Whether this tick's draws are thrown away (its picture is not drawn): callers can skip preparing them.
@@ -4614,6 +4632,49 @@ std::shared_ptr<Prog0Constants> g_rec_p0;
 std::shared_ptr<Prog0Palette>   g_rec_palette;
 size_t                          g_rec_last_size = 0; // the game recording's, which alone is sized from it
 bool                            g_rec_game = false;
+// How far a map piece's draws could merge (DC_VITA_DIAG): each piece's draws, then how many are left once draws
+// that differ only in what merging could carry are joined. [0] draws, [1] same texture, state and shader
+// flags, [2] also the same material colours, [3] also the same model matrix (no re-placing of vertices).
+static int                g_map_piece = -1; // the map piece being drawn (MapPieceCountBegin), -1 none
+struct MapDrawKey {
+    TextureBinding binding;
+    DrawState      state;
+    uint32_t       flags;
+    float          colours[8];
+    float          model[16];
+};
+static std::vector<MapDrawKey> g_map_piece_draws;
+static void MapPieceTally() {
+    const auto distinct = [](int level) {
+        unsigned long long n = 0;
+        for (size_t i = 0; i < g_map_piece_draws.size(); i++) {
+            bool seen = false;
+            for (size_t j = 0; j < i && !seen; j++) {
+                const MapDrawKey &a = g_map_piece_draws[i], &b = g_map_piece_draws[j];
+                seen = a.binding == b.binding && a.state == b.state && a.flags == b.flags &&
+                       (level < 2 || std::memcmp(a.colours, b.colours, sizeof a.colours) == 0) &&
+                       (level < 3 || std::memcmp(a.model, b.model, sizeof a.model) == 0);
+            }
+            n += seen ? 0 : 1;
+        }
+        return n;
+    };
+    if (!g_map_piece_draws.empty()) {
+        g_map_merge[0] += g_map_piece_draws.size();
+        for (int level = 1; level < 4; level++) g_map_merge[level] += distinct(level);
+        g_map_pieces_counted++;
+    }
+    g_map_piece_draws.clear();
+}
+void MapPieceCountBegin(int piece) {
+    if (g_map_piece >= 0) MapPieceTally();
+    g_map_piece = Diag() && g_recording && !g_drop_recording ? piece : -1;
+}
+void MapPieceCountEnd() {
+    if (g_map_piece >= 0) MapPieceTally();
+    g_map_piece = -1;
+}
+
 void RecordOrRunMesh(MeshHandle mesh, uint32_t first, uint32_t count, std::span<const Vertex3D> vertices,
                      std::span<const uint32_t> indices, const MeshConstants &mc, const Prog0Constants *p0,
                      const TextureBinding &binding, const DrawState &state, const Prog0Palette *palette = nullptr) {
@@ -4628,6 +4689,13 @@ void RecordOrRunMesh(MeshHandle mesh, uint32_t first, uint32_t count, std::span<
         return;
     }
     if (g_drop_recording) return;
+    if (g_map_piece >= 0 && p0 != nullptr) {
+        MapDrawKey key{.binding = binding, .state = state, .flags = p0->flags};
+        std::memcpy(key.colours, p0->diffuse, sizeof p0->diffuse);
+        std::memcpy(key.colours + 4, p0->specular, sizeof p0->specular);
+        std::memcpy(key.model, p0->model_world, sizeof key.model);
+        g_map_piece_draws.push_back(key);
+    }
     // Timed one call in 16 (scaled up): reading the clock twice a mesh cost a good part of what it measured.
     const bool     timed = (g_rec_meshes++ & 15) == 0;
     const uint64_t rec_t0 = timed ? ProfNow() : 0;
@@ -4675,6 +4743,9 @@ void DrawMeshImmediateProg0(std::span<const Vertex3D> vertices, std::span<const 
                             const DrawState &state, const MeshTransform *, const Prog0Palette *palette) {
     RecordOrRunMesh(kNullMesh, 0, 0, vertices, indices, mc, &p0, binding, state, palette);
 }
+
+// Whether the game tick now ending (or last begun) records a picture that is thrown away (for the perf zones).
+bool VitaGameTickHidden() { return g_game_tick_hidden; }
 
 // Whether the game can leave out preparing this tick's draws: it is recording a picture that won't be drawn
 // (the GL thread busy, or the tick late), so every draw would be thrown away. DC_VITA_SKIP_HIDDEN=0: prepare
@@ -4860,6 +4931,7 @@ void BeginRecording(RecordingKind kind) {
         }
     }
     g_drop_recording = kind == RecordingKind::Game && g_worker_on && !g_tick_shown;
+    if (kind == RecordingKind::Game) g_game_tick_hidden = g_drop_recording;
     if (kind == RecordingKind::Game) {
         // DC2_PERF_ZONES=hidden: the perf run's zones time only ticks whose picture is thrown away (sampling_fine
         // stays on while the run measures).
@@ -5108,7 +5180,10 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
                 exp_window = exp_now;
                 exp_pictures = 0;
             }
-            if (false && g_canonical_renders % 900 == 0) { // was a hitch every ~30 s: L + R + Select instead
+            // DC_VITA_SHOT_EVERY=<pictures> (a test aid, for emulators): saves shot_latest that often (a hitch each
+            // time; on the Vita, L + R + Select instead).
+            static const int shot_every = [] { const char *v = std::getenv("DC_VITA_SHOT_EVERY"); return v != nullptr ? std::max(0, std::atoi(v)) : 0; }();
+            if (shot_every > 0 && g_canonical_renders % shot_every == 0) {
                 DumpTarget(Resolve(kMainTarget), "shot_latest");
                 BindTarget(Resolve(kMainTarget));
             }

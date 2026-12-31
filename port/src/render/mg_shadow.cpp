@@ -140,6 +140,12 @@ int mgCShadowMDT::DataAssignMDT(std::span<std::byte> model, mgCMemory *memory,
     return 1;
 }
 
+#ifdef __vita__
+namespace gfx {
+bool VitaShadowsOn(); // gfx_vgl.cpp
+}
+#endif
+
 namespace vu = dc::vu1;
 
 namespace {
@@ -505,6 +511,11 @@ int mgCShadowMDT::CreateRenderInfoPacket(u_int * /*packet*/, float (*matrix)[4],
     if (!mgPortRendererReady() || !mgPortFrameOpen() || !mgPortInShadow()) {
         return 0;
     }
+#ifdef __vita__
+    if (!gfx::VitaShadowsOn()) {
+        return 0; // switched off: the renderer would drop the volume
+    }
+#endif
 
     static thread_local std::vector<gfx::Vertex3D> vertices;
     static thread_local std::vector<uint32_t>      indices;

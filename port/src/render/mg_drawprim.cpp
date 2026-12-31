@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -693,6 +694,13 @@ void Kick(const mgCDrawPrim &self, PrimRun *run, uint32_t gs_x, uint32_t gs_y, u
 
 } // namespace
 
+#ifdef __vita__
+namespace gfx {
+bool VitaSkipHiddenDraws(); // gfx_vgl.cpp
+}
+unsigned long long g_hidden_prims_skipped = 0; // 2D builders left empty on hidden ticks (the Vita's report)
+#endif
+
 void mgCDrawPrim::Begin2() {
     // A disabled builder skips End2, so state left by an earlier primitive is dropped here.
     runs.insert_or_assign(this, PrimRun{});
@@ -728,6 +736,16 @@ void mgCDrawPrim::Begin2() {
     mgPortGs().test = draw_env.test.value;
     mgPortGs().zbuf = draw_env.zbuf.value;
     mgPortGs().alpha = draw_env.alpha.value;
+#ifdef __vita__
+    // A tick whose picture is thrown away (the renderer drops every 2D draw then): the builder keeps its state
+    // (colour, texture, GS registers, all still written) but assembles no vertices, as a disabled one does.
+    // DC_VITA_HIDDEN_PRIMS=0: build them anyway.
+    static const bool build_hidden = [] { const char *v = std::getenv("DC_VITA_HIDDEN_PRIMS"); return v != nullptr && v[0] == '0'; }();
+    if (!build_hidden && gfx::VitaSkipHiddenDraws()) {
+        disabled = 1;
+        ++g_hidden_prims_skipped;
+    }
+#endif
 }
 
 void mgCDrawPrim::BeginDma() {

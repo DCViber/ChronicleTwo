@@ -32,6 +32,13 @@
 #include "text/bounded.hpp"
 #include "water.hpp"
 
+#ifdef __vita__
+namespace gfx {
+void MapPieceCountBegin(int piece); // gfx_vgl.cpp: counts how far each map piece's draws could merge
+void MapPieceCountEnd();
+}
+#endif
+
 /**
  * Class name returned by the map object.
  */
@@ -703,6 +710,24 @@ int CMap::GetPlaceColParts(mgVu0FBOX *box, CMapParts **out, int max) {
     effect_num = 0;
     i = 0;
     out_index = 0;
+#ifdef __vita__
+    {
+        static int reported = 0;
+        if (reported < 3 && getenv("DC_VITA_DIAG") != nullptr) {
+            int named = 0, bounded = 0;
+            for (int k = 0; k < place_parts_num; k++) {
+                named += place_parts[k].name[0] != 0;
+                bounded += place_parts[k].name[0] != 0 && place_parts[k].col_bound_valid;
+            }
+            static const CMap *last = nullptr;
+            if (last != this) {
+                last = this;
+                reported++;
+                std::fprintf(stderr, "collision: map %p has %d place parts, %d named, %d with collision bounds\n", static_cast<void *>(this), place_parts_num, named, bounded);
+            }
+        }
+    }
+#endif
 
     for (; i < place_parts_num; i++, parts++) {
         u8 unused = parts->name[0] == 0;
@@ -1047,6 +1072,9 @@ int CMap::DrawSub(int direct) {
         }
 
         if (direct != 0) {
+#ifdef __vita__
+            gfx::MapPieceCountBegin(i);
+#endif
             drawn = parts->DrawDirect();
         } else {
             drawn = parts->Draw();
@@ -1055,6 +1083,9 @@ int CMap::DrawSub(int direct) {
         total += drawn;
         ResetFuncPLight(light_count);
     }
+#ifdef __vita__
+    gfx::MapPieceCountEnd();
+#endif
 
     mgPlightEnable(plight_enable);
 
@@ -1441,7 +1472,11 @@ void CMap::DrawTrBox() {
 
 int CMap::GetPoly(int kind, CCPoly *polys, mgVu0FBOX &box, int max) {
     CMapParts *found[128];
-    int        found_count = GetPlaceColParts(&box, found, 128);
+    int        found_count = 0;
+    {
+        CT_PROFILE_ZONE("Map collision: find parts");
+        found_count = GetPlaceColParts(&box, found, 128);
+    }
     int        total = 0;
     int        i = {};
     int        j = {};

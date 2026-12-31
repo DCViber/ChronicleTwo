@@ -1,4 +1,5 @@
 #include "common.h"
+#include "profile.hpp"
 
 #include <libvu0.h>
 
@@ -217,8 +218,11 @@ int CColFrame::PickUpNearPoly(CCPoly *out, const mgVu0FBOX &box, int max) {
     }
 
     if (collision != nullptr && (flags & COL_FRAME_FLAG_SELF)) {
+        {
+        CT_PROFILE_ZONE("Collision piece: matrices");
         GetLWMatrix(world);
         mgInverseOfLWMatrix(world, inverse); // GetInverseMatrix, without working out the same matrix again
+        }
         std::memmove(bmin, box.min, sizeof(float) * 4);
         std::memmove(bmax, box.max, sizeof(float) * 4);
         corners[0][0] = bmin[0];
@@ -257,7 +261,11 @@ int CColFrame::PickUpNearPoly(CCPoly *out, const mgVu0FBOX &box, int max) {
         mgVectorMaxMin(max0, min0, transformed[0], transformed[1], transformed[2], transformed[3]);
         mgVectorMaxMin(max1, min1, transformed[4], transformed[5], transformed[6], transformed[7]);
         mgVectorMaxMin(local_box.max, local_box.min, max0, max1, min0, min1);
-        count = collision->PickUpNearPoly(out, local_box, max);
+        {
+            CT_PROFILE_ZONE("Collision piece: mesh search");
+            count = collision->PickUpNearPoly(out, local_box, max);
+        }
+        CT_PROFILE_ZONE("Collision piece: to world");
         pre_trance_normal(world);
 
         for (i = 0; i < count; i++) {

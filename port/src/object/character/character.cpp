@@ -592,6 +592,7 @@ float CCharacter2::GetCameraDist() {
 #ifdef __vita__
 namespace gfx {
 bool VitaSkipHiddenDraws();
+bool VitaShadowsOn(); // gfx_vgl.cpp: shadows switched on
 }
 #endif
 
@@ -761,6 +762,14 @@ int CCharacter2::DrawShadowDirect() {
     shadow_frame->SetPosition(position);
     shadow_frame->SetRotation(rotation);
     shadow_frame->SetScale(scale);
+
+#ifdef __vita__
+    // Shadows switched off (L + R + Left): the renderer drops the volumes, so the shadow model isn't posed or
+    // built. Its place above is still kept.
+    if (!gfx::VitaShadowsOn()) {
+        return 0;
+    }
+#endif
 
     if (now_set >= 0 && now_set < CHARA_MOTION_SET_MAX) {
         DeformMesh(shadow_frame, &shadow_motion[now_set], shadow_frame_info_view, false);

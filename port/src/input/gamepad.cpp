@@ -605,6 +605,20 @@ void CGamePad::UpDate() {
         Play(&pad[0]);
     }
 
+    // DC2_AUTO_CROSS=<ticks> (a test aid, for emulators): presses Cross for one tick every that many ticks, so a
+    // run gets past message boxes with nobody at the pad.
+    static const int auto_cross = [] {
+        const char *v = std::getenv("DC2_AUTO_CROSS");
+        return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+    }();
+    if (auto_cross > 0) {
+        static int auto_cross_ticks = 0;
+        if (++auto_cross_ticks >= auto_cross) {
+            auto_cross_ticks = 0;
+            pad[0].button |= PAD_CROSS;
+        }
+    }
+
     dc2::debug::ApplyHalloweenPreambleAcknowledgement(*this);
 
     // Retail applies pad 0's left stick to both thresholds, whichever host device supplies each axis.

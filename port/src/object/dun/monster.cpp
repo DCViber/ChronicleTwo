@@ -1625,6 +1625,7 @@ void CMonsterMan::CollisionCheck(CActiveMonster *monster, float *pos, float *mov
         return;
     }
 
+    CT_PROFILE_ZONE("Monster push: other monsters");
     for (i = 0; i < MONSTER_ACTIVE_MAX + 1; i++) {
         if (i == 0) {
             other = static_cast<CActiveMonster *>(scene->GetCharacter(0));

@@ -54,6 +54,12 @@
 #include "title.hpp"
 #include "userdata.hpp"
 
+#ifdef __vita__
+namespace gfx {
+bool VitaGameTickHidden(); // gfx_vgl.cpp
+}
+#endif
+
 extern unsigned char PortGameBootInit asm("Title_GameBootInit");
 
 namespace {
@@ -1148,6 +1154,9 @@ void PerfLog(const char *label, int mode, double seconds, const PerfSpan &span, 
 // Each zone's game-thread time at the last tick, and its largest single-tick time.
 std::array<std::uint64_t, 512> zone_last{};
 std::array<std::uint64_t, 512> zone_max{};
+// Each zone's game-thread time in ticks whose picture was thrown away (Vita), and how many ticks of each kind.
+std::array<std::uint64_t, 512> zone_hidden{};
+std::uint64_t                  zone_ticks_hidden = 0, zone_ticks_shown = 0;
 
 void PerfLogZones(int ticks) {
 #ifndef CT_ENABLE_TRACY
@@ -1188,6 +1197,19 @@ void PerfLogZones(int ticks) {
                     static_cast<double>(zone_max[static_cast<std::size_t>(site - gfx::profile::sites.data())]) / 1.0e6,
                     static_cast<double>(site->game_count.load()) / std::max(1, ticks),
                     static_cast<double>(site->other_ns.load()) / per_tick, site->name);
+    }
+    // The same zones split by tick kind: a shown tick prepares its picture, a hidden one (late, or the GL thread
+    // busy) throws it away, so the shown column holds the drawing.
+    CT_LOG_INFO(Main, "perf zone split: {} shown ticks, {} hidden ticks", zone_ticks_shown, zone_ticks_hidden);
+    for (const gfx::profile::Site *site : order) {
+        const auto   index = static_cast<std::size_t>(site - gfx::profile::sites.data());
+        const double hidden_ns = static_cast<double>(zone_hidden[index]);
+        const double shown_ns = std::max(0.0, static_cast<double>(site->game_ns.load()) - hidden_ns);
+        const double shown = shown_ns / 1.0e6 / static_cast<double>(std::max<std::uint64_t>(1, zone_ticks_shown));
+        const double hidden_ms = hidden_ns / 1.0e6 / static_cast<double>(std::max<std::uint64_t>(1, zone_ticks_hidden));
+        if (shown + hidden_ms >= 0.05) {
+            CT_LOG_INFO(Main, "perf zone split {:8.3f} ms a shown tick {:8.3f} ms a hidden tick | {}", shown, hidden_ms, site->name);
+        }
     }
 #else
     static_cast<void>(ticks);
@@ -2050,10 +2072,19 @@ bool GamePerfEnabled() { return perf.seconds > 0; }
 void GamePerfTickTimes(double update_ms, double busy_ms) {
 #ifndef CT_ENABLE_TRACY
     if (gfx::profile::sampling) {
+#ifdef __vita__
+        const bool hidden = gfx::VitaGameTickHidden();
+#else
+        const bool hidden = false;
+#endif
+        ++(hidden ? zone_ticks_hidden : zone_ticks_shown);
         const int count = std::min(gfx::profile::site_count.load(), gfx::profile::kMaxSites);
         for (int index = 0; index < count; ++index) {
             const std::uint64_t now_ns = gfx::profile::sites[static_cast<std::size_t>(index)].game_ns.load();
             zone_max[static_cast<std::size_t>(index)] = std::max(zone_max[static_cast<std::size_t>(index)], now_ns - zone_last[static_cast<std::size_t>(index)]);
+            if (hidden) {
+                zone_hidden[static_cast<std::size_t>(index)] += now_ns - zone_last[static_cast<std::size_t>(index)];
+            }
             zone_last[static_cast<std::size_t>(index)] = now_ns;
         }
     }

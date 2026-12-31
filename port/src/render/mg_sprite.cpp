@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <unordered_map>
@@ -100,6 +101,12 @@ void mgCSprite::SetColor(int r, int g, int b, int a) {
     color.bytes.alpha = a;
     color.bytes.q = 0;
 }
+
+#ifdef __vita__
+namespace gfx {
+bool VitaSkipHiddenDraws(); // gfx_vgl.cpp
+}
+#endif
 
 // Defined in mg_sprite.hpp.
 void mgCSprite::Draw(float (*matrix)[4], mgCDrawManager *manager) {
@@ -460,6 +467,13 @@ int mgC3DSprite::Draw(u_int * /*tag*/, float (*matrix)[4], mgCDrawManager *manag
 
     CreateRenderInfoPacket(nullptr, matrix, render_info);
     const BillboardPacket &state = PacketOf(this);
+#ifdef __vita__
+    // A tick whose picture is thrown away: the renderer would drop every batch (DC_VITA_HIDDEN_PRIMS=0: send them).
+    static const bool build_hidden = [] { const char *v = std::getenv("DC_VITA_HIDDEN_PRIMS"); return v != nullptr && v[0] == '0'; }();
+    if (!build_hidden && gfx::VitaSkipHiddenDraws()) {
+        return 0;
+    }
+#endif
 
     for (const BillboardBatch &batch : state.batches) {
         SubmitSpriteBatch(batch, state.setup);
